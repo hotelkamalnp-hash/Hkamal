@@ -78,8 +78,11 @@ import {
   getSupabaseClient,
   hydrateCatalogFromSupabaseDirect,
   resolveSupabaseStaffSession,
+  fetchSupabaseStaffRoster,
+  STATIC_ROLE_PERMISSIONS,
   testSupabaseConnection,
 } from '../services/supabase';
+import { apiFetch, apiUrl, setAuthToken, clearAuthToken, getApiBaseUrl } from '../utils/apiClient';
 import { queryClient } from '../services/queryClient';
 import { performanceTracker } from '../services/performanceTracker';
 import {
@@ -107,6 +110,7 @@ import {
   INITIAL_EXPRESS_TURNOVERS,
   INITIAL_ROOM_SERVICE_REQUESTS,
   INITIAL_VIP_GUEST_PROFILES,
+  mergeBillSettings,
 } from '../services/restaurantBillingData';
 
 // Visual assets - bundled via Vite imports for GitHub Pages compatibility
@@ -966,7 +970,12 @@ interface HotelContextType {
 
   // Staff & RBAC Management
   addStaff: (member: Omit<StaffUser, 'id'> & { password?: string }) => Promise<void> | void;
-  updateStaffRoleAndPermissions: (staffId: string, role: StaffRole, permissions: string[]) => Promise<void> | void;
+  updateStaffRoleAndPermissions: (
+    staffId: string,
+    role: StaffRole,
+    permissions: string[],
+    status?: 'active' | 'on-leave' | 'inactive'
+  ) => Promise<void> | void;
   deleteStaff: (staffId: string) => Promise<void> | void;
 
   // Authentication & Staff Session
@@ -1039,7 +1048,20 @@ interface HotelContextType {
 
   // Fast Role Switcher & Credential Balancing
   fastSwitchRole: (role: StaffRole | 'guest', staffId?: string) => void;
-  updateStaffCredentials: (staffId: string, updates: { username?: string; password?: string; name?: string; role?: StaffRole; status?: 'active' | 'on-leave' | 'inactive'; department?: string }) => Promise<void> | void;
+  updateStaffCredentials: (
+    staffId: string,
+    updates: {
+      username?: string;
+      password?: string;
+      name?: string;
+      email?: string;
+      phone?: string;
+      role?: StaffRole;
+      permissions?: string[];
+      status?: 'active' | 'on-leave' | 'inactive';
+      department?: string;
+    }
+  ) => Promise<void> | void;
   resetAllHotelDataToDefault: () => void;
 
   // Tenant Setup, Multi-Hotel Customization & Mail SMTP
@@ -1474,11 +1496,41 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [activeRole, setActiveRole] = useState<StaffRole | 'guest'>('guest');
   const [activeUser, setActiveUser] = useState<StaffUser | null>(null);
   const [isStaffLoggedIn, setIsStaffLoggedIn] = useState<boolean>(false);
+  const [activeGuestSession, setActiveGuestSession] = useState<GuestRoomSession | null>(() => {
+    const saved = localStorage.getItem('kamal_hotel_active_guest_session');
+    return saved ? JSON.parse(saved) : null;
+  });
 
-  const hydrateAuthorizedStaffContext = async (role: StaffRole) => {
-    if (role === 'super_admin' || role === 'admin' || role === 'hotel_manager') {
+  useEffect(() => {
+    if (activeGuestSession) {
+      localStorage.setItem('kamal_hotel_active_guest_session', JSON.stringify(activeGuestSession));
+    } else {
+      localStorage.removeItem('kamal_hotel_active_guest_session');
+    }
+  }, [activeGuestSession]);
+
+  const userHasAnyPerm = (
+    userOrRole: StaffRole | { role: StaffRole; permissions?: string[] },
+    required: string[]
+  ): boolean => {
+    if (typeof userOrRole === 'string') {
+      if (userOrRole === 'super_admin') return true;
+      const rolePerms = STATIC_ROLE_PERMISSIONS[userOrRole] || [];
+      return rolePerms.includes('all_access') || required.some((p) => rolePerms.includes(p));
+    }
+    if (userOrRole.role === 'super_admin') return true;
+    const perms = Array.isArray(userOrRole.permissions)
+      ? userOrRole.permissions
+      : STATIC_ROLE_PERMISSIONS[userOrRole.role] || [];
+    return perms.includes('all_access') || required.some((p) => perms.includes(p));
+  };
+
+  const hydrateAuthorizedStaffContext = async (
+    userOrRole: StaffRole | { role: StaffRole; permissions?: string[] }
+  ) => {
+    if (userHasAnyPerm(userOrRole, ['manage_staff', 'edit_cms', 'view_audit_logs', 'all_access'])) {
       try {
-        const staffRes = await fetch('/api/auth/staff', { credentials: 'include' });
+        const staffRes = await apiFetch('/api/auth/staff');
         if (staffRes.ok) {
           const staffData = await staffRes.json().catch(() => null);
           if (Array.isArray(staffData?.staff) && staffData.staff.length > 0) {
@@ -1489,9 +1541,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         // Keep current roster if backend offline
       }
     }
-    if (role === 'super_admin' || role === 'admin') {
+    if (userHasAnyPerm(userOrRole, ['manage_smtp', 'all_access'])) {
       try {
-        const smtpRes = await fetch('/api/settings/smtp', { credentials: 'include' });
+        const smtpRes = await apiFetch('/api/settings/smtp');
         if (smtpRes.ok) {
           const smtpData = await smtpRes.json().catch(() => null);
           if (smtpData?.smtp) {
@@ -1511,8 +1563,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [backendConnected, setBackendConnected] = useState<boolean>(false);
   const backendAvailableRef = useRef<boolean>(false);
 
-  const apiBaseUrl = ((import.meta.env.VITE_API_BASE_URL as string) || '').trim().replace(/\/+$/, '');
-  const apiUrl = (endpoint: string) => (apiBaseUrl ? `${apiBaseUrl}${endpoint}` : endpoint);
+  const hasNodeBackend = () => backendAvailableRef.current || Boolean(getApiBaseUrl());
 
   const normalizeRoomToken = (val?: string): string =>
     (val || '')
@@ -1530,10 +1581,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const persistCollectionItem = (collection: string, id: string, payload: unknown) => {
     if (!id) return;
     if (backendAvailableRef.current) {
-      fetch(apiUrl(`/api/pms/collection/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`), {
+      apiFetch(`/api/pms/collection/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify(payload),
       }).catch(() => {});
       return;
@@ -1557,9 +1607,8 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const removeCollectionItem = (collection: string, id: string) => {
     if (!id) return;
     if (backendAvailableRef.current) {
-      fetch(apiUrl(`/api/pms/collection/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`), {
+      apiFetch(`/api/pms/collection/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`, {
         method: 'DELETE',
-        credentials: 'include',
       }).catch(() => {});
       return;
     }
@@ -1575,10 +1624,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const persistSetting = (settingKey: 'theme' | 'bill' | 'floors', payload: unknown) => {
     if (backendAvailableRef.current) {
-      fetch(apiUrl(`/api/pms/settings/${settingKey}`), {
+      apiFetch(`/api/pms/settings/${settingKey}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify(payload),
       }).catch(() => {});
       return;
@@ -1641,7 +1689,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }));
     }
     if (kv.billSettings && typeof kv.billSettings === 'object') {
-      setBillSettings((prev) => ({ ...prev, ...(kv.billSettings as Partial<BillSettings>) }));
+      setBillSettings((prev) => mergeBillSettings(prev, kv.billSettings as Partial<BillSettings>));
     }
     if (Array.isArray(kv.floors)) setFloors(kv.floors as string[]);
 
@@ -1664,7 +1712,12 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (includeStaffRecords) {
       if (Array.isArray(cols.roomUnits) && cols.roomUnits.length > 0) setRoomUnits(cols.roomUnits as RoomOperationalUnit[]);
       if (Array.isArray(snap.bookings)) setBookings(snap.bookings as Booking[]);
-      if (Array.isArray(cols.staff) && cols.staff.length > 0) setStaff(cols.staff as StaffUser[]);
+      const directRoster = await fetchSupabaseStaffRoster(client);
+      if (directRoster.length > 0) {
+        setStaff(directRoster as StaffUser[]);
+      } else if (Array.isArray(cols.staff) && cols.staff.length > 0) {
+        setStaff(cols.staff as StaffUser[]);
+      }
       if (Array.isArray(cols.invoices)) setInvoices(cols.invoices as MasterInvoice[]);
       if (Array.isArray(cols.restaurantOrders)) setRestaurantOrders(cols.restaurantOrders as RestaurantOrder[]);
       if (Array.isArray(cols.stockItems)) setStockItems(cols.stockItems as StockItem[]);
@@ -1694,7 +1747,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const refreshBootstrapFromServer = async () => {
     try {
-      const res = await fetch(apiUrl('/api/pms/bootstrap'), { credentials: 'include' });
+      const res = await apiFetch('/api/pms/bootstrap');
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !contentType.includes('application/json')) return;
       const data = await res.json().catch(() => null);
@@ -1704,7 +1757,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setBackendConnected(true);
 
       if (data.themeConfig) setThemeConfig((prev) => ({ ...prev, ...data.themeConfig }));
-      if (data.billSettings) setBillSettings((prev) => ({ ...prev, ...data.billSettings }));
+      if (data.billSettings) setBillSettings((prev) => mergeBillSettings(prev, data.billSettings));
       if (Array.isArray(data.floors)) setFloors(data.floors);
       if (Array.isArray(data.rooms)) setRooms(data.rooms);
       if (Array.isArray(data.amenities)) setAmenities(data.amenities);
@@ -1782,6 +1835,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             const { data: sessionData } = await client.auth.getSession();
             if (!active) return;
             if (sessionData?.session?.user) {
+              if (sessionData.session.access_token) {
+                setAuthToken(sessionData.session.access_token);
+              }
               const resolved = await resolveSupabaseStaffSession(client, sessionData.session.user);
               if (!active) return;
               if (resolved.ok && resolved.user) {
@@ -1798,6 +1854,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
         }
         if (!active) return;
+        clearAuthToken();
         setActiveRole('guest');
         setActiveUser(null);
         setIsStaffLoggedIn(false);
@@ -1805,9 +1862,10 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       try {
-        const res = await fetch(apiUrl('/api/auth/session'), { credentials: 'include' });
+        const res = await apiFetch('/api/auth/session');
         if (!active) return;
         if (!res.ok) {
+          clearAuthToken();
           setActiveRole('guest');
           setActiveUser(null);
           setIsStaffLoggedIn(false);
@@ -1815,27 +1873,33 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
         const data = await res.json().catch(() => null);
         if (!active || !data?.authenticated || !data?.user) {
+          clearAuthToken();
           setActiveRole('guest');
           setActiveUser(null);
           setIsStaffLoggedIn(false);
           return;
         }
 
+        if (typeof data.token === 'string') {
+          setAuthToken(data.token);
+        }
         const user = data.user as StaffUser;
         setActiveUser(user);
         setActiveRole(user.role);
         setIsStaffLoggedIn(true);
-        await hydrateAuthorizedStaffContext(user.role);
+        await hydrateAuthorizedStaffContext(user);
 
         if (typeof data.expiresAt === 'number') {
           const msRemaining = Math.max(0, data.expiresAt - Date.now());
           if (msRemaining === 0) {
+            clearAuthToken();
             setActiveRole('guest');
             setActiveUser(null);
             setIsStaffLoggedIn(false);
           } else {
             expiryTimer = setTimeout(() => {
               if (!active) return;
+              clearAuthToken();
               setActiveRole('guest');
               setActiveUser(null);
               setIsStaffLoggedIn(false);
@@ -1845,6 +1909,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       } catch {
         if (!active) return;
+        clearAuthToken();
         setActiveRole('guest');
         setActiveUser(null);
         setIsStaffLoggedIn(false);
@@ -1879,14 +1944,21 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const connect = () => {
       if (closedByCleanup) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      const qs = new URLSearchParams();
+      if (activeGuestSession?.roomNumber && activeGuestSession?.passcode) {
+        qs.set('room', activeGuestSession.roomNumber);
+        qs.set('pin', activeGuestSession.passcode);
+      }
+      const wsPath = qs.toString() ? `/ws?${qs.toString()}` : '/ws';
+      ws = new WebSocket(`${proto}//${window.location.host}${wsPath}`);
       ws.onopen = () => {
         reconnectDelay = 2000;
       };
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data);
-          const { event, payload } = msg || {};
+          const event = msg?.event || msg?.type;
+          const payload = msg?.payload;
           if (!event) return;
           if (event === 'booking:created' && payload?.booking) {
             setBookings((prev) => upsertItem(prev, payload.booking));
@@ -1918,17 +1990,48 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             if (payload.updatedUnit) {
               setRoomUnits((prev) => upsertItem(prev, payload.updatedUnit, false));
             }
-          } else if ((event === 'payment:recorded' || event === 'invoice:updated') && payload) {
+          } else if (
+            (event === 'payment:recorded' ||
+              event === 'payment:completed' ||
+              event === 'payment:refunded' ||
+              event === 'invoice:updated') &&
+            payload
+          ) {
             if (payload.invoice) setInvoices((prev) => upsertItem(prev, payload.invoice));
             if (payload.booking) setBookings((prev) => upsertItem(prev, payload.booking));
+            window.dispatchEvent(new CustomEvent('kamal-accounting-updated', { detail: payload }));
+          } else if (event === 'accounting:updated') {
+            window.dispatchEvent(new CustomEvent('kamal-accounting-updated', { detail: payload || {} }));
+          } else if (event === 'staff:updated' && payload?.user) {
+            const incomingUser = payload.user as StaffUser;
+            setStaff((prev) => upsertItem(prev, incomingUser, false));
+            setActiveUser((prevActive) => {
+              if (prevActive && prevActive.id === incomingUser.id) {
+                setActiveRole(incomingUser.role);
+                return incomingUser;
+              }
+              return prevActive;
+            });
+          } else if (event === 'staff:deleted' && payload?.id) {
+            setStaff((prev) => prev.filter((s) => s.id !== payload.id));
+            setActiveUser((prevActive) => {
+              if (prevActive && prevActive.id === payload.id) {
+                clearAuthToken();
+                setActiveRole('guest');
+                setIsStaffLoggedIn(false);
+                return null;
+              }
+              return prevActive;
+            });
           } else if (event === 'theme:updated' && payload) {
             setThemeConfig((prev) => ({ ...prev, ...payload }));
           } else if (event === 'billSettings:updated' && payload) {
-            setBillSettings((prev) => ({ ...prev, ...payload }));
+            setBillSettings((prev) => mergeBillSettings(prev, payload));
           } else if (event === 'floors:updated' && Array.isArray(payload)) {
             setFloors(payload);
-          } else if (event === 'nightAudit:completed' && payload) {
+          } else if ((event === 'nightAudit:completed' || event === 'nightaudit:closed') && payload) {
             setNightAudits((prev) => upsertItem(prev, payload));
+            window.dispatchEvent(new CustomEvent('kamal-accounting-updated', { detail: payload }));
           } else if (event === 'order:created' && payload) {
             setRestaurantOrders((prev) => upsertItem(prev, payload));
           } else if (event === 'chat:message' && payload) {
@@ -1958,6 +2061,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               staffAvailability: setStaffAvailability,
               surveys: setSurveys,
               digitalKeycards: setDigitalKeycards,
+              doorUnlockLogs: setDoorUnlockLogs,
               maintenanceTickets: setMaintenanceTickets,
               rewardsMembers: setLoyaltyMembers,
               wakeUpCalls: setWakeUpCalls,
@@ -1965,9 +2069,12 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               expressTurnovers: setExpressTurnovers,
               roomServiceRequests: setRoomServiceRequests,
               vipProfiles: setVipGuestProfiles,
+              guestSessions: setGuestSessions,
               invoices: setInvoices,
               guestChatMessages: setGuestChatMessages,
               operationalAlerts: setOperationalAlerts,
+              notifications: setNotifications,
+              auditLogs: setAuditLogs,
             };
             const setter = mapSet[col];
             if (setter) {
@@ -1976,6 +2083,18 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               } else if (op === 'deleted' && id) {
                 setter((prev) => prev.filter((x) => x.id !== id));
               }
+            }
+            if (col === 'invoices') {
+              window.dispatchEvent(new CustomEvent('kamal-accounting-updated', { detail: payload || {} }));
+            }
+            if (
+              col === 'guestSessions' &&
+              op === 'updated' &&
+              item &&
+              activeGuestSession?.roomNumber === item.roomNumber &&
+              activeGuestSession?.bookingCode === item.bookingCode
+            ) {
+              setActiveGuestSession(item.isActive ? item : null);
             }
           }
         } catch {
@@ -1997,7 +2116,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (timer) clearTimeout(timer);
       if (ws && ws.readyState === WebSocket.OPEN) ws.close();
     };
-  }, [backendConnected, isStaffLoggedIn]);
+  }, [backendConnected, isStaffLoggedIn, activeGuestSession?.roomNumber, activeGuestSession?.passcode]);
 
   const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(false);
   const [loginModalTargetRole, setLoginModalTargetRole] = useState<StaffRole | undefined>(undefined);
@@ -2273,7 +2392,11 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // ----------------- BILLING & INVOICES STATE -----------------
   const [billSettings, setBillSettings] = useState<BillSettings>(() => {
     const saved = localStorage.getItem('kamal_hotel_bill_settings_v1');
-    return saved ? JSON.parse(saved) : INITIAL_BILL_SETTINGS;
+    try {
+      return saved ? mergeBillSettings(INITIAL_BILL_SETTINGS, JSON.parse(saved)) : INITIAL_BILL_SETTINGS;
+    } catch {
+      return INITIAL_BILL_SETTINGS;
+    }
   });
 
   const [invoices, setInvoices] = useState<MasterInvoice[]>(() => {
@@ -2295,22 +2418,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return saved ? JSON.parse(saved) : INITIAL_GUEST_SESSIONS;
   });
 
-  const [activeGuestSession, setActiveGuestSession] = useState<GuestRoomSession | null>(() => {
-    const saved = localStorage.getItem('kamal_hotel_active_guest_session');
-    return saved ? JSON.parse(saved) : null;
-  });
-
   useEffect(() => {
     localStorage.setItem('kamal_hotel_guest_sessions_v1', JSON.stringify(guestSessions));
   }, [guestSessions]);
-
-  useEffect(() => {
-    if (activeGuestSession) {
-      localStorage.setItem('kamal_hotel_active_guest_session', JSON.stringify(activeGuestSession));
-    } else {
-      localStorage.removeItem('kamal_hotel_active_guest_session');
-    }
-  }, [activeGuestSession]);
 
   // ----------------- IN-ROOM INTERCOM & VOIP -----------------
   const [guestChatMessages, setGuestChatMessages] = useState<CSRChatMessage[]>([
@@ -2571,6 +2681,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isRead: false,
     };
     setOperationalAlerts((prev) => [newAlert, ...prev]);
+    if (isStaffLoggedIn) {
+      persistCollectionItem('operationalAlerts', newAlert.id, newAlert);
+    }
 
     // Check if current active user role should see toast
     const isTargeted =
@@ -2585,6 +2698,10 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const markAlertAsRead = (alertId: string) => {
+    const existing = operationalAlerts.find((a) => a.id === alertId);
+    if (existing && isStaffLoggedIn) {
+      persistCollectionItem('operationalAlerts', alertId, { ...existing, isRead: true });
+    }
     setOperationalAlerts((prev) =>
       prev.map((a) => (a.id === alertId ? { ...a, isRead: true } : a))
     );
@@ -2720,10 +2837,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     persistCollectionItem('guestSessions', issuedPin.roomNumber, issuedPin);
 
     if (backendAvailableRef.current) {
-      fetch(`/api/bookings/${encodeURIComponent(bookingId)}/assign-room`, {
+      apiFetch(`/api/bookings/${encodeURIComponent(bookingId)}/assign-room`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({ roomNumber }),
       }).catch(() => {});
     }
@@ -3103,10 +3219,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
 
       if (backendAvailableRef.current) {
-        fetch(`/api/bookings/${encodeURIComponent(bookingId)}/status`, {
+        apiFetch(`/api/bookings/${encodeURIComponent(bookingId)}/status`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
           body: JSON.stringify({ status }),
         }).catch(() => {});
       }
@@ -3213,10 +3328,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const taxFormatted = formatCurrency(booking.taxAmount, booking.currency);
       const totalFormatted = formatCurrency(booking.totalAmount, booking.currency);
 
-      const res = await fetch('/api/bookings/send-confirmation-email', {
+      const res = await apiFetch('/api/bookings/send-confirmation-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           bookingCode: booking.bookingCode,
           guestName: booking.guestName,
@@ -3434,13 +3548,69 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     showToast('FAQ Removed', 'FAQ removed from landing page.');
   };
 
-  // Staff & RBAC (server-enforced Super Admin routes)
+  // Staff & RBAC (server-enforced manage_staff/Super Admin routes + Supabase static host mode)
   const addStaff = async (userData: Omit<StaffUser, 'id' | 'lastActive'> & { password?: string }) => {
+    if (!hasNodeBackend()) {
+      if (
+        activeRole !== 'super_admin' &&
+        !activeUser?.permissions?.includes('all_access') &&
+        !activeUser?.permissions?.includes('manage_staff')
+      ) {
+        showToast('Access Denied', 'Staff management authorization required to create staff accounts.', 'error');
+        return;
+      }
+      const client = getSupabaseClient(themeConfig.supabaseUrl, themeConfig.supabaseAnonKey);
+      const rolePerms =
+        Array.isArray(userData.permissions) && userData.permissions.length > 0
+          ? [...userData.permissions]
+          : [...(STATIC_ROLE_PERMISSIONS[userData.role] || [])];
+      const cleanEmail = userData.email.trim().toLowerCase();
+      const cleanUsername = (userData.username || cleanEmail.split('@')[0] || 'staff').trim().toLowerCase();
+      const createdUser: StaffUser = {
+        id: 'staff-' + Date.now() + '-' + Math.random().toString(36).substring(2, 5),
+        name: userData.name.trim(),
+        username: cleanUsername,
+        email: cleanEmail,
+        phone: (userData.phone || '').trim(),
+        role: userData.role,
+        permissions: rolePerms,
+        status: userData.status || 'active',
+        department: (userData.department || 'Hotel Operations').trim(),
+        lastActive: new Date().toISOString(),
+        authSource: 'supabase',
+      };
+      if (client) {
+        const { error } = await client.from('staff_users').insert({
+          id: createdUser.id,
+          name: createdUser.name,
+          username: createdUser.username,
+          email: createdUser.email,
+          phone: createdUser.phone,
+          role: createdUser.role,
+          permissions: createdUser.permissions,
+          status: createdUser.status,
+          department: createdUser.department,
+          last_active: createdUser.lastActive,
+        });
+        if (error) {
+          showToast('Database Write Error', error.message || 'Unable to insert staff row into Supabase.', 'error');
+          return;
+        }
+      }
+      setStaff((prev) => [...prev, createdUser]);
+      addAuditLog('Staff Member Added', 'staff', `Added ${createdUser.name} (${createdUser.email}) with role ${createdUser.role}`);
+      showToast(
+        'Staff Profile Saved',
+        `${createdUser.name} added to Supabase staff roster. Ensure their Supabase Auth login is created/invited in Supabase Authentication -> Users if using static GitHub Pages.`,
+        'success'
+      );
+      return;
+    }
+
     try {
-      const res = await fetch('/api/auth/staff', {
+      const res = await apiFetch('/api/auth/staff', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           name: userData.name,
           username: userData.username,
@@ -3448,15 +3618,16 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           phone: userData.phone,
           password: userData.password,
           role: userData.role,
+          permissions: Array.isArray(userData.permissions) && userData.permissions.length > 0 ? userData.permissions : undefined,
           department: userData.department,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || !data?.user) {
-        showToast('Access Denied', data?.error || 'Super Admin authentication required to create staff accounts.', 'error');
+        showToast('Access Denied', data?.error || 'Staff management privileges required to create staff accounts.', 'error');
         return;
       }
-      setStaff((prev) => [...prev, data.user as StaffUser]);
+      setStaff((prev) => [...prev.filter((s) => s.id !== data.user.id), data.user as StaffUser]);
       addAuditLog('Staff Member Added', 'staff', `Added ${data.user.name} with role ${data.user.role}`);
       showToast('Staff Member Added', `${data.user.name} added to hotel operations team.`, 'success');
     } catch {
@@ -3470,25 +3641,82 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     permissions: string[],
     status?: 'active' | 'on-leave' | 'inactive'
   ) => {
-    try {
-      const res = await fetch(`/api/auth/staff/${encodeURIComponent(staffId)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ role, status }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok || !data?.user) {
-        showToast('Access Denied', data?.error || 'Super Admin privileges required to change staff roles.', 'error');
+    const target = staff.find((s) => s.id === staffId);
+    if (!hasNodeBackend()) {
+      if (
+        activeRole !== 'super_admin' &&
+        !activeUser?.permissions?.includes('all_access') &&
+        !activeUser?.permissions?.includes('manage_staff')
+      ) {
+        showToast('Access Denied', 'Staff management privileges required to change staff roles.', 'error');
         return;
       }
+      const nextPerms = permissions.length > 0 ? permissions : [...(STATIC_ROLE_PERMISSIONS[role] || [])];
+      const nextStatus = status || target?.status || 'active';
+      const client = getSupabaseClient(themeConfig.supabaseUrl, themeConfig.supabaseAnonKey);
+      if (client) {
+        const updatePayload = {
+          role,
+          permissions: nextPerms,
+          status: nextStatus,
+          last_active: new Date().toISOString(),
+        };
+        const { data: updatedRows, error } = await client
+          .from('staff_users')
+          .update(updatePayload)
+          .eq('id', staffId)
+          .select('id');
+        if (!error && (!updatedRows || updatedRows.length === 0) && target?.email) {
+          await client.from('staff_users').update(updatePayload).ilike('email', target.email);
+        } else if (error) {
+          showToast('Update Failed', error.message || 'Unable to update staff role in Supabase.', 'error');
+          return;
+        }
+      }
+      const updatedUser: StaffUser | undefined = target
+        ? { ...target, role, permissions: nextPerms, status: nextStatus }
+        : undefined;
       setStaff((prev) =>
-        prev.map((s) => (s.id === staffId ? { ...(data.user as StaffUser), permissions: data.user.permissions || permissions } : s))
+        prev.map((s) => (s.id === staffId ? { ...s, role, permissions: nextPerms, status: nextStatus } : s))
       );
+      if (updatedUser && activeUser?.id === staffId) {
+        setActiveUser(updatedUser);
+        setActiveRole(updatedUser.role);
+      }
       addAuditLog(
         'Staff Role & RBAC Updated',
         'security',
-        `Updated role for ${data.user.name} to "${role}" (${permissions.length} permissions).`
+        `Updated role for ${target?.name || staffId} to "${role}" (${nextPerms.length} permissions).`
+      );
+      showToast('Permissions Updated', `Role updated for ${target?.name || 'staff member'}`, 'success');
+      return;
+    }
+
+    try {
+      const res = await apiFetch(`/api/auth/staff/${encodeURIComponent(staffId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          role,
+          permissions: Array.isArray(permissions) ? permissions : undefined,
+          status,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok || !data?.user) {
+        showToast('Access Denied', data?.error || 'Staff management privileges required to change staff roles.', 'error');
+        return;
+      }
+      const updatedUser = data.user as StaffUser;
+      setStaff((prev) => prev.map((s) => (s.id === staffId ? updatedUser : s)));
+      if (activeUser?.id === staffId) {
+        setActiveUser(updatedUser);
+        setActiveRole(updatedUser.role);
+      }
+      addAuditLog(
+        'Staff Role & RBAC Updated',
+        'security',
+        `Updated role for ${data.user.name} to "${role}" (${updatedUser.permissions?.length || permissions.length} permissions).`
       );
       showToast('Permissions Updated', `Role updated for ${data.user.name}`, 'success');
     } catch {
@@ -3498,14 +3726,40 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteStaff = async (staffId: string) => {
     const target = staff.find((s) => s.id === staffId);
+    if (!hasNodeBackend()) {
+      if (
+        activeRole !== 'super_admin' &&
+        !activeUser?.permissions?.includes('all_access') &&
+        !activeUser?.permissions?.includes('manage_staff')
+      ) {
+        showToast('Access Denied', 'Staff management privileges required to remove staff.', 'error');
+        return;
+      }
+      if (staffId === activeUser?.id || target?.role === 'super_admin') {
+        showToast('Protected Account', 'Cannot delete the active Super Admin account.', 'warning');
+        return;
+      }
+      const client = getSupabaseClient(themeConfig.supabaseUrl, themeConfig.supabaseAnonKey);
+      if (client) {
+        const { error } = await client.from('staff_users').delete().eq('id', staffId);
+        if (error) {
+          showToast('Delete Failed', error.message || 'Unable to remove staff row in Supabase.', 'error');
+          return;
+        }
+      }
+      setStaff((prev) => prev.filter((s) => s.id !== staffId));
+      addAuditLog('Staff Member Removed', 'security', `Removed staff member ${target?.name || staffId}`);
+      showToast('Staff Removed', 'Member deleted from access registry.', 'success');
+      return;
+    }
+
     try {
-      const res = await fetch(`/api/auth/staff/${encodeURIComponent(staffId)}`, {
+      const res = await apiFetch(`/api/auth/staff/${encodeURIComponent(staffId)}`, {
         method: 'DELETE',
-        credentials: 'include',
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
-        showToast('Access Denied', data?.error || 'Super Admin privileges required to remove staff.', 'error');
+        showToast('Access Denied', data?.error || 'Staff management privileges required to remove staff.', 'error');
         return;
       }
       setStaff((prev) => prev.filter((s) => s.id !== staffId));
@@ -3666,6 +3920,10 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
     }
 
+    if (authData.session?.access_token) {
+      setAuthToken(authData.session.access_token);
+    }
+
     const authenticatedUser = resolved.user as StaffUser;
     setActiveUser(authenticatedUser);
     setActiveRole(authenticatedUser.role);
@@ -3695,10 +3953,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     password: string
   ): Promise<{ success: boolean; message: string; user?: StaffUser }> => {
     try {
-      const res = await fetch(apiUrl('/api/auth/login'), {
+      const res = await apiFetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           usernameOrEmail: usernameOrEmail.trim(),
           password,
@@ -3719,6 +3976,12 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           success: false,
           message: data?.message || data?.error || 'Authentication failed. Check username/email and password.',
         };
+      }
+
+      backendAvailableRef.current = true;
+      setBackendConnected(true);
+      if (typeof data.token === 'string') {
+        setAuthToken(data.token);
       }
 
       const authenticatedUser = data.user as StaffUser;
@@ -3746,7 +4009,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       localStorage.removeItem('kamal_hotel_session');
 
       await refreshBootstrapFromServer();
-      await hydrateAuthorizedStaffContext(authenticatedUser.role);
+      await hydrateAuthorizedStaffContext(authenticatedUser);
 
       addAuditLog(
         'Staff Authentication Success',
@@ -3775,10 +4038,11 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const logoutStaff = async () => {
     const prevName = activeUser?.name || 'Staff User';
     try {
-      await fetch(apiUrl('/api/auth/logout'), { method: 'POST', credentials: 'include' });
+      await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
       // Proceed cleanly with local state clearance
     }
+    clearAuthToken();
     setActiveRole('guest');
     setActiveUser(null);
     setIsStaffLoggedIn(false);
@@ -3799,11 +4063,55 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const changeUserPassword = async (userId: string, newPass: string) => {
     const target = staff.find((s) => s.id === userId);
+    if (!hasNodeBackend()) {
+      if (
+        activeRole !== 'super_admin' &&
+        !activeUser?.permissions?.includes('all_access') &&
+        !activeUser?.permissions?.includes('manage_staff')
+      ) {
+        showToast('Password Update Failed', 'Staff management privileges required.', 'error');
+        return;
+      }
+      const client = getSupabaseClient(themeConfig.supabaseUrl, themeConfig.supabaseAnonKey);
+      if (!client) {
+        showToast('Password Update Unavailable', 'Connect Supabase or backend server first.', 'warning');
+        return;
+      }
+      const isSelf =
+        userId === activeUser?.id ||
+        Boolean(target?.email && activeUser?.email && target.email.toLowerCase() === activeUser.email.toLowerCase());
+      if (isSelf) {
+        const { error } = await client.auth.updateUser({ password: newPass });
+        if (error) {
+          showToast('Password Update Failed', error.message, 'error');
+          return;
+        }
+        addAuditLog('Staff Password Updated', 'security', `Password rotated securely for ${target?.name || activeUser?.name}`);
+        showToast('Password Updated', `New password saved for ${target?.name || activeUser?.name}`, 'success');
+        return;
+      }
+      if (target?.email) {
+        const { error } = await client.auth.resetPasswordForEmail(target.email);
+        if (error) {
+          showToast('Reset Email Failed', error.message, 'error');
+          return;
+        }
+        addAuditLog('Password Reset Dispatched', 'security', `Password reset link sent to ${target.email}`);
+        showToast(
+          'Password Reset Email Sent',
+          `Sent secure reset link to ${target.email}. Direct password overwrite for other staff requires backend server URL.`,
+          'info'
+        );
+        return;
+      }
+      showToast('Backend Required', 'Setting another user password directly requires backend server.', 'warning');
+      return;
+    }
+
     try {
-      const res = await fetch(`/api/auth/staff/${encodeURIComponent(userId)}/password`, {
+      const res = await apiFetch(`/api/auth/staff/${encodeURIComponent(userId)}/password`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({ password: newPass }),
       });
       const data = await res.json().catch(() => ({}));
@@ -4282,15 +4590,16 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const stamp = new Date().toISOString().replace('T', ' ').substring(0, 16);
 
     setVipGuestProfiles((prev) =>
-      prev.map((v) =>
-        v.id === vip.id
-          ? {
-              ...v,
-              lastAlertTriggeredAt: stamp,
-              staysCount: v.staysCount + 1,
-            }
-          : v
-      )
+      prev.map((v) => {
+        if (v.id !== vip.id) return v;
+        const nextVip: VipGuestProfile = {
+          ...v,
+          lastAlertTriggeredAt: stamp,
+          staysCount: v.staysCount + 1,
+        };
+        if (isStaffLoggedIn) persistCollectionItem('vipProfiles', nextVip.id, nextVip);
+        return nextVip;
+      })
     );
 
     dispatchOperationalAlert({
@@ -4399,6 +4708,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setSurveys((prev) => [newSurvey, ...prev]);
+    if (isStaffLoggedIn) persistCollectionItem('surveys', newSurvey.id, newSurvey);
 
     const dispatchedRecords: NotificationRecord[] = [];
     const hotelLabel = themeConfig.hotelName || 'Kamal Hotel';
@@ -4471,20 +4781,21 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const completedAt = new Date().toISOString().replace('T', ' ').substring(0, 16);
 
     setSurveys((prev) =>
-      prev.map((s) =>
-        s.id === target.id
-          ? {
-              ...s,
-              status: 'completed',
-              completedAt,
-              overallRating: payload.overallRating,
-              ratings: payload.ratings,
-              npsScore: payload.npsScore,
-              wouldRecommend: payload.wouldRecommend,
-              comment: payload.comment.trim(),
-            }
-          : s
-      )
+      prev.map((s) => {
+        if (s.id !== target.id) return s;
+        const nextSurvey: PostCheckoutSurvey = {
+          ...s,
+          status: 'completed',
+          completedAt,
+          overallRating: payload.overallRating,
+          ratings: payload.ratings,
+          npsScore: payload.npsScore,
+          wouldRecommend: payload.wouldRecommend,
+          comment: payload.comment.trim(),
+        };
+        if (isStaffLoggedIn) persistCollectionItem('surveys', nextSurvey.id, nextSurvey);
+        return nextSurvey;
+      })
     );
 
     const isLowScore = payload.overallRating <= 3 || payload.npsScore <= 6;
@@ -4529,7 +4840,12 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     setSurveys((prev) =>
-      prev.map((s) => (s.id === surveyId ? { ...s, publishedAsReview: true } : s))
+      prev.map((s) => {
+        if (s.id !== surveyId) return s;
+        const nextSurvey = { ...s, publishedAsReview: true };
+        if (isStaffLoggedIn) persistCollectionItem('surveys', nextSurvey.id, nextSurvey);
+        return nextSurvey;
+      })
     );
   };
 
@@ -4569,10 +4885,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
       persistBookingDirect(checkedOutBooking);
       if (backendAvailableRef.current) {
-        fetch(`/api/bookings/${encodeURIComponent(matchingBooking.id)}/status`, {
+        apiFetch(`/api/bookings/${encodeURIComponent(matchingBooking.id)}/status`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
           body: JSON.stringify({ status: 'checked-out' }),
         }).catch(() => {});
       }
@@ -4767,6 +5082,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: new Date().toISOString().replace('T', ' ').substring(0, 16),
     };
     setShiftHandovers((prev) => [newShift, ...prev]);
+    persistCollectionItem('shiftHandovers', newShift.id, newShift);
     addAuditLog('Shift Handover Submitted', 'staff', `${shiftData.staffName} submitted ${shiftData.shift} shift log (Cash: NPR ${shiftData.cashInDrawerNPR.toLocaleString()})`);
     showToast('Shift Logged', `${shiftData.shift.toUpperCase()} handover recorded.`, 'success');
   };
@@ -4847,10 +5163,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     if (backendAvailableRef.current) {
-      fetch('/api/accounting/night-audit', {
+      apiFetch('/api/accounting/night-audit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({ cashDrawerCountedUSD }),
       })
         .then((r) => r.json())
@@ -4912,32 +5227,132 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       username?: string;
       password?: string;
       name?: string;
+      email?: string;
+      phone?: string;
       role?: StaffRole;
+      permissions?: string[];
       status?: 'active' | 'on-leave' | 'inactive';
       department?: string;
     }
   ) => {
+    const target = staff.find((s) => s.id === staffId);
+    if (!hasNodeBackend()) {
+      if (
+        activeRole !== 'super_admin' &&
+        !activeUser?.permissions?.includes('all_access') &&
+        !activeUser?.permissions?.includes('manage_staff')
+      ) {
+        showToast('Access Denied', 'Staff management privileges required to update credentials.', 'error');
+        return;
+      }
+      const nextRole = updates.role || target?.role || 'receptionist';
+      const nextPerms = Array.isArray(updates.permissions)
+        ? [...updates.permissions]
+        : updates.role && target && updates.role !== target.role
+        ? [...(STATIC_ROLE_PERMISSIONS[updates.role] || [])]
+        : target?.permissions || [...(STATIC_ROLE_PERMISSIONS[nextRole] || [])];
+      const nextName = updates.name !== undefined ? updates.name.trim() : target?.name || 'Staff Member';
+      const nextUsername = updates.username !== undefined ? updates.username.trim().toLowerCase() : target?.username || '';
+      const nextEmail = updates.email !== undefined ? updates.email.trim().toLowerCase() : target?.email || '';
+      const nextPhone = updates.phone !== undefined ? updates.phone.trim() : target?.phone || '';
+      const nextStatus = updates.status || target?.status || 'active';
+      const nextDept = updates.department !== undefined ? updates.department.trim() : target?.department || 'Hotel Operations';
+
+      const client = getSupabaseClient(themeConfig.supabaseUrl, themeConfig.supabaseAnonKey);
+      if (client) {
+        const dbPayload = {
+          name: nextName,
+          username: nextUsername,
+          email: nextEmail,
+          phone: nextPhone,
+          role: nextRole,
+          permissions: nextPerms,
+          status: nextStatus,
+          department: nextDept,
+          last_active: new Date().toISOString(),
+        };
+        const { data: updatedRows, error } = await client
+          .from('staff_users')
+          .update(dbPayload)
+          .eq('id', staffId)
+          .select('id');
+        if (!error && (!updatedRows || updatedRows.length === 0) && target?.email) {
+          await client.from('staff_users').update(dbPayload).ilike('email', target.email);
+        } else if (error) {
+          showToast('Update Failed', error.message || 'Unable to update staff record in Supabase.', 'error');
+          return;
+        }
+
+        if (updates.password && updates.password.trim().length >= 8) {
+          const isSelf =
+            staffId === activeUser?.id ||
+            Boolean(target?.email && activeUser?.email && target.email.toLowerCase() === activeUser.email.toLowerCase());
+          if (isSelf) {
+            const { error: pwError } = await client.auth.updateUser({ password: updates.password });
+            if (pwError) {
+              showToast('Password Update Warning', pwError.message, 'warning');
+            }
+          } else if (target?.email) {
+            await client.auth.resetPasswordForEmail(target.email).catch(() => {});
+          }
+        }
+      }
+
+      const updatedUser: StaffUser | undefined = target
+        ? {
+            ...target,
+            name: nextName,
+            username: nextUsername,
+            email: nextEmail,
+            phone: nextPhone,
+            role: nextRole,
+            permissions: nextPerms,
+            status: nextStatus,
+            department: nextDept,
+          }
+        : undefined;
+
+      if (updatedUser) {
+        setStaff((prev) => prev.map((s) => (s.id === staffId ? updatedUser : s)));
+        if (activeUser?.id === staffId) {
+          setActiveUser(updatedUser);
+          setActiveRole(updatedUser.role);
+        }
+      }
+      addAuditLog(
+        'Staff Credentials Updated',
+        'staff',
+        `Updated credentials for ${nextName} (username: ${nextUsername})`
+      );
+      showToast('Credentials Saved', `Updated account credentials for ${nextName}`, 'success');
+      return;
+    }
+
     try {
-      const res = await fetch(`/api/auth/staff/${encodeURIComponent(staffId)}`, {
+      const res = await apiFetch(`/api/auth/staff/${encodeURIComponent(staffId)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify(updates),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || !data?.user) {
-        showToast('Access Denied', data?.error || 'Super Admin privileges required to update credentials.', 'error');
+        showToast('Access Denied', data?.error || 'Staff management privileges required to update credentials.', 'error');
         return;
       }
+      const updatedUser = data.user as StaffUser;
       setStaff((prev) =>
-        prev.map((s) => (s.id === staffId ? (data.user as StaffUser) : s))
+        prev.map((s) => (s.id === staffId ? updatedUser : s))
       );
+      if (activeUser?.id === staffId) {
+        setActiveUser(updatedUser);
+        setActiveRole(updatedUser.role);
+      }
       addAuditLog(
         'Staff Credentials Updated',
         'staff',
-        `Updated credentials for ${data.user.name} (username: ${data.user.username})`
+        `Updated credentials for ${updatedUser.name} (username: ${updatedUser.username})`
       );
-      showToast('Credentials Saved', `Updated account credentials for ${data.user.name}`, 'success');
+      showToast('Credentials Saved', `Updated account credentials for ${updatedUser.name}`, 'success');
     } catch {
       showToast('Network Error', 'Unable to update staff credentials on server.', 'error');
     }
@@ -5017,6 +5432,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         notes: notes !== undefined ? notes : existing.notes,
       };
       setStaffShifts((prev) => prev.map((s) => (s.id === existing.id ? updated : s)));
+      persistCollectionItem('staffShifts', updated.id, updated);
       addAuditLog(
         'Shift Schedule Updated',
         'staff',
@@ -5040,6 +5456,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setStaffShifts((prev) => [created, ...prev]);
+    persistCollectionItem('staffShifts', created.id, created);
 
     dispatchOperationalAlert({
       title: 'Shift Assignment Updated',
@@ -5087,11 +5504,17 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     setStaffShifts((prev) =>
-      prev.map((s) =>
-        s.id === shiftId
-          ? { ...s, attendanceStatus: nextStatus, clockInTime: nextClockIn, clockOutTime: nextClockOut }
-          : s
-      )
+      prev.map((s) => {
+        if (s.id !== shiftId) return s;
+        const nextShift: StaffShiftAssignment = {
+          ...s,
+          attendanceStatus: nextStatus,
+          clockInTime: nextClockIn,
+          clockOutTime: nextClockOut,
+        };
+        persistCollectionItem('staffShifts', nextShift.id, nextShift);
+        return nextShift;
+      })
     );
 
     setStaff((prev) =>
@@ -5107,6 +5530,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const removeStaffShift = (shiftId: string) => {
     const target = staffShifts.find((s) => s.id === shiftId);
     setStaffShifts((prev) => prev.filter((s) => s.id !== shiftId));
+    removeCollectionItem('staffShifts', shiftId);
     if (target) {
       addAuditLog('Shift Removed', 'staff', `Removed ${target.shiftSlot} shift for ${target.staffName} on ${target.date}`);
       showToast('Shift Removed', `Removed shift for ${target.staffName}.`, 'info');
@@ -5122,20 +5546,19 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setStaffAvailability((prev) => {
       const existing = prev.find((a) => a.staffId === staffId && a.date === date);
       if (existing) {
-        return prev.map((a) =>
-          a.id === existing.id ? { ...a, availability, note } : a
-        );
+        const updated: StaffAvailabilityEntry = { ...existing, availability, note };
+        persistCollectionItem('staffAvailability', updated.id, updated);
+        return prev.map((a) => (a.id === existing.id ? updated : a));
       }
-      return [
-        ...prev,
-        {
-          id: 'av-' + Date.now() + '-' + Math.random().toString(36).substring(2, 5),
-          staffId,
-          date,
-          availability,
-          note,
-        },
-      ];
+      const created: StaffAvailabilityEntry = {
+        id: 'av-' + Date.now() + '-' + Math.random().toString(36).substring(2, 5),
+        staffId,
+        date,
+        availability,
+        note,
+      };
+      persistCollectionItem('staffAvailability', created.id, created);
+      return [...prev, created];
     });
     const member = staff.find((s) => s.id === staffId);
     showToast(
@@ -5148,10 +5571,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // ----------------- SMTP & TENANT ONBOARDING ACTIONS -----------------
   const updateSmtpConfig = async (updates: Partial<SmtpConfig>) => {
     try {
-      const response = await fetch('/api/settings/smtp', {
+      const response = await apiFetch('/api/settings/smtp', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify(updates),
       });
       const data = await response.json().catch(() => ({}));
@@ -5196,10 +5618,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     try {
-      const response = await fetch('/api/email/test-smtp', {
+      const response = await apiFetch('/api/email/test-smtp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           testEmail: target,
           hotelName: themeConfig.hotelName,
@@ -5439,10 +5860,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     // 3. Synchronize clean slate purge to Express backend or Supabase PostgreSQL
     if (backendAvailableRef.current) {
-      fetch('/api/admin/database/reset-fresh-production', {
+      apiFetch('/api/admin/database/reset-fresh-production', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify(options),
       }).catch(() => {});
     } else {
@@ -5623,8 +6043,8 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // ----------------- BILLING & INVOICING ACTIONS -----------------
   const updateBillSettings = (updates: Partial<BillSettings>) => {
     setBillSettings((prev) => {
-      const next = { ...prev, ...updates };
-      persistSetting('bill', backendAvailableRef.current ? updates : next);
+      const next = mergeBillSettings(prev, updates);
+      persistSetting('bill', next);
       return next;
     });
     addAuditLog('Bill Settings Customized', 'cms', 'Updated invoice template, tax/service rates, or logo.');
@@ -5756,15 +6176,16 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       balanceDueUSD: booking?.paymentStatus === 'paid' ? 0 : grandTotal,
       paymentStatus: booking?.paymentStatus || 'pending',
       paymentMethod: booking?.paymentMethod || 'card',
+      operatorName: activeUser?.name || 'Front Desk',
+      operatorRole: activeRole,
     };
 
     setInvoices((prev) => [newInv, ...prev]);
     persistCollectionItem('invoices', newInv.id, newInv);
     if (backendAvailableRef.current) {
-      fetch('/api/pms/invoices', {
+      apiFetch('/api/pms/invoices', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({ ...newInv, invoiceNumber: undefined }),
       })
         .then((r) => r.json())
@@ -5781,38 +6202,49 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const createCustomInvoice = (invData: Omit<MasterInvoice, 'id' | 'invoiceNumber' | 'issuedAt'>): MasterInvoice => {
     const invNum = 'KH-INV-' + new Date().getFullYear() + '-' + Math.floor(1000 + Math.random() * 9000);
-    const newInv: MasterInvoice = {
+    const stampedInv: MasterInvoice = {
       ...invData,
+      operatorName: invData.operatorName || activeUser?.name || 'Front Desk',
+      operatorRole: invData.operatorRole || activeRole,
       id: 'inv-' + Date.now(),
       invoiceNumber: invNum,
       issuedAt: new Date().toLocaleString(),
     };
-    setInvoices((prev) => [newInv, ...prev]);
-    persistCollectionItem('invoices', newInv.id, newInv);
+    setInvoices((prev) => [stampedInv, ...prev]);
+    persistCollectionItem('invoices', stampedInv.id, stampedInv);
     if (backendAvailableRef.current) {
-      fetch('/api/pms/invoices', {
+      apiFetch('/api/pms/invoices', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ ...newInv, invoiceNumber: undefined }),
+        body: JSON.stringify({ ...stampedInv, invoiceNumber: undefined }),
       })
         .then((r) => r.json())
         .then((d) => {
           if (d?.ok && d?.invoice) {
-            setInvoices((prev) => prev.map((x) => (x.id === newInv.id ? d.invoice : x)));
+            setInvoices((prev) => prev.map((x) => (x.id === stampedInv.id ? d.invoice : x)));
           }
         })
         .catch(() => {});
     }
     addAuditLog('Custom Bill Issued', 'payment', `Invoice ${invNum} created for ${invData.guestName} ($${invData.grandTotalUSD.toFixed(2)})`);
     showToast('Bill Created', `Invoice ${invNum} registered successfully.`);
-    return newInv;
+    return stampedInv;
   };
 
   const updateInvoice = (id: string, updates: Partial<MasterInvoice>) => {
     const existing = invoices.find((inv) => inv.id === id);
-    if (existing) persistCollectionItem('invoices', id, { ...existing, ...updates });
-    setInvoices((prev) => prev.map((inv) => (inv.id === id ? { ...inv, ...updates } : inv)));
+    const enrichedUpdates: Partial<MasterInvoice> = {
+      ...updates,
+      operatorName: updates.operatorName || activeUser?.name || existing?.operatorName,
+      operatorRole: updates.operatorRole || activeRole || existing?.operatorRole,
+    };
+    if (existing) persistCollectionItem('invoices', id, { ...existing, ...enrichedUpdates });
+    setInvoices((prev) => prev.map((inv) => (inv.id === id ? { ...inv, ...enrichedUpdates } : inv)));
+    addAuditLog(
+      'Invoice Adjusted',
+      'payment',
+      `Updated folio ${existing?.invoiceNumber || id}: ${updates.paymentStatus ? `status=${updates.paymentStatus}` : 'totals/metadata adjusted'}`
+    );
     showToast('Invoice Saved', 'Bill adjustments updated.', 'success');
   };
 
@@ -5856,10 +6288,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     if (backendAvailableRef.current) {
-      fetch('/api/payments/onsite', {
+      apiFetch('/api/payments/onsite', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({ invoiceId, amountUSD: amount, method }),
       }).catch(() => {});
     }
@@ -5911,7 +6342,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     try {
-      const res = await fetch('/api/guest/room-login', {
+      const res = await fetch(apiUrl('/api/guest/room-login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
@@ -6057,7 +6488,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       prev.map((dk) => {
         const dkNum = dk.roomNumber.toLowerCase().replace('room', '').trim();
         if (dkNum === normalizedTarget && dk.status === 'active') {
-          return { ...dk, status: 'revoked' };
+          const revoked = { ...dk, status: 'revoked' as const };
+          if (isStaffLoggedIn) persistCollectionItem('digitalKeycards', revoked.id, revoked);
+          return revoked;
         }
         return dk;
       })
@@ -6102,6 +6535,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setDigitalKeycards((prev) => [created, ...prev]);
+    if (isStaffLoggedIn) persistCollectionItem('digitalKeycards', created.id, created);
 
     addAuditLog(
       'Digital QR Keycard Issued',
@@ -6119,7 +6553,12 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const revokeDigitalKeycard = (keyId: string) => {
     const target = digitalKeycards.find((k) => k.id === keyId);
     setDigitalKeycards((prev) =>
-      prev.map((k) => (k.id === keyId ? { ...k, status: 'revoked' } : k))
+      prev.map((k) => {
+        if (k.id !== keyId) return k;
+        const revoked = { ...k, status: 'revoked' as const };
+        if (isStaffLoggedIn) persistCollectionItem('digitalKeycards', revoked.id, revoked);
+        return revoked;
+      })
     );
     if (target) {
       addAuditLog('Digital Keycard Revoked', 'security', `Revoked QR Keycard ${target.keyToken} (${target.roomNumber})`);
@@ -6135,9 +6574,12 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const nextExpiry = new Date(baseMs + extraHours * 3600 * 1000).toISOString();
 
     setDigitalKeycards((prev) =>
-      prev.map((k) =>
-        k.id === keyId ? { ...k, expiresAt: nextExpiry, status: 'active' } : k
-      )
+      prev.map((k) => {
+        if (k.id !== keyId) return k;
+        const extended = { ...k, expiresAt: nextExpiry, status: 'active' as const };
+        if (isStaffLoggedIn) persistCollectionItem('digitalKeycards', extended.id, extended);
+        return extended;
+      })
     );
     addAuditLog(
       'Digital Keycard Extended',
@@ -6198,6 +6640,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         reason,
       };
       setDoorUnlockLogs((prev) => [evt, ...prev.slice(0, 49)]);
+      if (isStaffLoggedIn) persistCollectionItem('doorUnlockLogs', evt.id, evt);
     };
 
     if (!matchedKey) {
@@ -6247,6 +6690,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setDigitalKeycards((prev) =>
       prev.map((k) => (k.id === matchedKey.id ? updatedKey : k))
     );
+    if (isStaffLoggedIn) persistCollectionItem('digitalKeycards', updatedKey.id, updatedKey);
 
     const scopeLabel =
       matchedKey.accessScope === 'vip_all_access'
@@ -6301,19 +6745,23 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setMaintenanceTickets((prev) => [ticket, ...prev]);
+    persistCollectionItem('maintenanceTickets', ticket.id, ticket);
 
     // Auto-update physical RoomOperationalUnit so Room Heatmap immediately displays "Out of Order"
-    setRoomUnits((prev) =>
-      prev.map((u) =>
-        u.id === unit.id
-          ? {
-              ...u,
-              cleanStatus: 'out_of_order',
-              maintenanceNote: cleanTitle,
-            }
-          : u
-      )
-    );
+    setRoomUnits((prev) => {
+      const nextUnits = prev.map((u) => {
+        if (u.id !== unit.id) return u;
+        const nextUnit: RoomOperationalUnit = {
+          ...u,
+          cleanStatus: 'out_of_order',
+          maintenanceNote: cleanTitle,
+        };
+        persistCollectionItem('roomUnits', nextUnit.id, nextUnit);
+        return nextUnit;
+      });
+      syncRoomCatalogFromUnits(nextUnits);
+      return nextUnits;
+    });
 
     dispatchOperationalAlert({
       title: `Room ${unit.roomNumber} Marked Out of Order`,
@@ -6347,17 +6795,18 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!target) return;
 
     setMaintenanceTickets((prev) =>
-      prev.map((t) =>
-        t.id === ticketId
-          ? {
-              ...t,
-              status,
-              assignedTechnician:
-                assignedTechnician !== undefined ? assignedTechnician : t.assignedTechnician,
-              repairNotes: repairNotes !== undefined ? repairNotes : t.repairNotes,
-            }
-          : t
-      )
+      prev.map((t) => {
+        if (t.id !== ticketId) return t;
+        const nextTicket: MaintenanceTicket = {
+          ...t,
+          status,
+          assignedTechnician:
+            assignedTechnician !== undefined ? assignedTechnician : t.assignedTechnician,
+          repairNotes: repairNotes !== undefined ? repairNotes : t.repairNotes,
+        };
+        persistCollectionItem('maintenanceTickets', nextTicket.id, nextTicket);
+        return nextTicket;
+      })
     );
 
     addAuditLog(
@@ -6388,41 +6837,46 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
 
     setMaintenanceTickets((prev) =>
-      prev.map((t) =>
-        t.id === ticketId
-          ? {
-              ...t,
-              status: 'resolved',
-              repairNotes: repairNotes !== undefined && repairNotes.trim() ? repairNotes.trim() : t.repairNotes,
-              confirmedByManager: managerName,
-              resolvedAt: nowStamp,
-            }
-          : t
-      )
-    );
-
-    setRoomUnits((prev) =>
-      prev.map((u) => {
-        if (u.id !== target.unitId) return u;
-        if (remainingOpenForRoom.length > 0) {
-          return {
-            ...u,
-            cleanStatus: 'out_of_order',
-            maintenanceNote: remainingOpenForRoom[0].issueTitle,
-          };
-        }
-        return {
-          ...u,
-          cleanStatus: nextRoomCleanStatus,
-          maintenanceNote: '',
-          inspectedBy: nextRoomCleanStatus === 'clean' || nextRoomCleanStatus === 'inspected' ? managerName : u.inspectedBy,
-          lastCleanedAt:
-            nextRoomCleanStatus === 'clean' || nextRoomCleanStatus === 'inspected'
-              ? `Repaired & Verified ${nowStamp.slice(11)}`
-              : u.lastCleanedAt,
+      prev.map((t) => {
+        if (t.id !== ticketId) return t;
+        const nextTicket: MaintenanceTicket = {
+          ...t,
+          status: 'resolved',
+          repairNotes: repairNotes !== undefined && repairNotes.trim() ? repairNotes.trim() : t.repairNotes,
+          confirmedByManager: managerName,
+          resolvedAt: nowStamp,
         };
+        persistCollectionItem('maintenanceTickets', nextTicket.id, nextTicket);
+        return nextTicket;
       })
     );
+
+    setRoomUnits((prev) => {
+      const nextUnits = prev.map((u) => {
+        if (u.id !== target.unitId) return u;
+        const nextUnit: RoomOperationalUnit =
+          remainingOpenForRoom.length > 0
+            ? {
+                ...u,
+                cleanStatus: 'out_of_order',
+                maintenanceNote: remainingOpenForRoom[0].issueTitle,
+              }
+            : {
+                ...u,
+                cleanStatus: nextRoomCleanStatus,
+                maintenanceNote: '',
+                inspectedBy: nextRoomCleanStatus === 'clean' || nextRoomCleanStatus === 'inspected' ? managerName : u.inspectedBy,
+                lastCleanedAt:
+                  nextRoomCleanStatus === 'clean' || nextRoomCleanStatus === 'inspected'
+                    ? `Repaired & Verified ${nowStamp.slice(11)}`
+                    : u.lastCleanedAt,
+              };
+        persistCollectionItem('roomUnits', nextUnit.id, nextUnit);
+        return nextUnit;
+      });
+      syncRoomCatalogFromUnits(nextUnits);
+      return nextUnits;
+    });
 
     addAuditLog(
       'Maintenance Repairs Confirmed',
@@ -6541,6 +6995,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setLoyaltyMembers((prev) =>
         prev.map((m) => (m.id === existing.id ? updatedMember : m))
       );
+      if (isStaffLoggedIn) persistCollectionItem('rewardsMembers', updatedMember.id, updatedMember);
 
       addAuditLog(
         'Kamal Rewards Adjusted',
@@ -6587,6 +7042,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setLoyaltyMembers((prev) => [createdMember, ...prev]);
+    if (isStaffLoggedIn) persistCollectionItem('rewardsMembers', createdMember.id, createdMember);
 
     addAuditLog(
       'Kamal Rewards Member Enrolled',
@@ -6675,6 +7131,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setWakeUpCalls((prev) => [newCall, ...prev]);
+    if (isStaffLoggedIn) persistCollectionItem('wakeUpCalls', newCall.id, newCall);
 
     const deliveryLabel =
       deliveryMethod === 'both'
@@ -6716,13 +7173,15 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setWakeUpCalls((prev) =>
       prev.map((w) => {
         if (w.id !== wakeUpId) return w;
-        return {
+        const nextCall: WakeUpCallRequest = {
           ...w,
           status,
           acknowledgedBy: status === 'acknowledged' || status === 'completed' ? w.acknowledgedBy || actor : w.acknowledgedBy,
           completedBy: status === 'completed' ? actor : w.completedBy,
           completedAt: status === 'completed' ? nowStamp : w.completedAt,
         };
+        if (isStaffLoggedIn) persistCollectionItem('wakeUpCalls', nextCall.id, nextCall);
+        return nextCall;
       })
     );
 
@@ -6795,6 +7254,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setDeepCleaningSchedules((prev) => [created, ...prev]);
+    persistCollectionItem('deepCleaningSchedules', created.id, created);
     addAuditLog(
       'Deep-Clean Schedule Created',
       'cms',
@@ -6825,12 +7285,14 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         } else if (sched.status === 'completed') {
           nextStatus = 'scheduled';
         }
-        return {
+        const updated: DeepCleaningSchedule = {
           ...sched,
           tasks: nextTasks,
           status: nextStatus,
           completedAt: nextStatus === 'completed' ? nowStamp : undefined,
         };
+        persistCollectionItem('deepCleaningSchedules', updated.id, updated);
+        return updated;
       })
     );
   };
@@ -6841,7 +7303,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setDeepCleaningSchedules((prev) =>
       prev.map((s) => {
         if (s.id !== scheduleId) return s;
-        return {
+        const updated: DeepCleaningSchedule = {
           ...s,
           status,
           tasks:
@@ -6850,6 +7312,8 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               : s.tasks,
           completedAt: status === 'completed' ? nowStamp : undefined,
         };
+        persistCollectionItem('deepCleaningSchedules', updated.id, updated);
+        return updated;
       })
     );
     if (target) {
@@ -6885,12 +7349,14 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         targetName = item.itemName;
         targetFloor = item.floor;
         resultingStock = nextStock;
-        return {
+        const updated: FloorSupplyItem = {
           ...item,
           currentStock: nextStock,
           lastRestockedAt: nextStock >= item.currentStock ? nowStamp : item.lastRestockedAt,
           updatedBy: actor,
         };
+        persistCollectionItem('floorSupplies', updated.id, updated);
+        return updated;
       })
     );
 
@@ -6926,6 +7392,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setFloorSupplies((prev) => [created, ...prev]);
+    persistCollectionItem('floorSupplies', created.id, created);
     addAuditLog(
       'Floor Supply Item Added',
       'cms',
@@ -6939,22 +7406,25 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const markRoomReadyForGuestFromTurnover = (unitId: string, roomNumber: string, jobCode: string) => {
     const actor = activeUser?.name || 'Housekeeping Team';
     const readyStamp = `Today ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-    setRoomUnits((prev) =>
-      prev.map((u) =>
-        u.id === unitId
-          ? {
-              ...u,
-              occupancyStatus: 'vacant',
-              cleanStatus: 'inspected',
-              maintenanceNote: '',
-              currentGuestName: undefined,
-              currentBookingCode: undefined,
-              inspectedBy: `Ready for Guest (${jobCode})`,
-              lastCleanedAt: readyStamp,
-            }
-          : u
-      )
-    );
+    setRoomUnits((prev) => {
+      const nextUnits = prev.map((u) => {
+        if (u.id !== unitId) return u;
+        const nextUnit: RoomOperationalUnit = {
+          ...u,
+          occupancyStatus: 'vacant',
+          cleanStatus: 'inspected',
+          maintenanceNote: '',
+          currentGuestName: undefined,
+          currentBookingCode: undefined,
+          inspectedBy: `Ready for Guest (${jobCode})`,
+          lastCleanedAt: readyStamp,
+        };
+        persistCollectionItem('roomUnits', nextUnit.id, nextUnit);
+        return nextUnit;
+      });
+      syncRoomCatalogFromUnits(nextUnits);
+      return nextUnits;
+    });
 
     dispatchOperationalAlert({
       title: `Room ${roomNumber} Ready for Guest`,
@@ -7017,20 +7487,24 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setExpressTurnovers((prev) => [newJob, ...prev]);
+    persistCollectionItem('expressTurnovers', newJob.id, newJob);
 
     // Move room into turnaround on heatmap
-    setRoomUnits((prev) =>
-      prev.map((u) =>
-        u.id === unit.id
-          ? {
-              ...u,
-              occupancyStatus: 'vacant',
-              cleanStatus: 'in_progress',
-              assignedHousekeeper: newJob.assignedHousekeeper,
-            }
-          : u
-      )
-    );
+    setRoomUnits((prev) => {
+      const nextUnits = prev.map((u) => {
+        if (u.id !== unit.id) return u;
+        const nextUnit: RoomOperationalUnit = {
+          ...u,
+          occupancyStatus: 'vacant',
+          cleanStatus: 'in_progress',
+          assignedHousekeeper: newJob.assignedHousekeeper,
+        };
+        persistCollectionItem('roomUnits', nextUnit.id, nextUnit);
+        return nextUnit;
+      });
+      syncRoomCatalogFromUnits(nextUnits);
+      return nextUnits;
+    });
 
     dispatchOperationalAlert({
       title: `Express Turnover Triggered (Room ${unit.roomNumber})`,
@@ -7082,12 +7556,14 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           movedBackToProgressUnit = job.unitId;
         }
 
-        return {
+        const updatedJob: ExpressTurnoverJob = {
           ...job,
           steps: nextSteps,
           status: nextStatus,
           completedAt: allDone ? nowFull : undefined,
         };
+        persistCollectionItem('expressTurnovers', updatedJob.id, updatedJob);
+        return updatedJob;
       })
     );
 
@@ -7095,11 +7571,16 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const target = completedJobTarget as { unitId: string; roomNumber: string; jobCode: string };
       markRoomReadyForGuestFromTurnover(target.unitId, target.roomNumber, target.jobCode);
     } else if (movedBackToProgressUnit) {
-      setRoomUnits((prev) =>
-        prev.map((u) =>
-          u.id === movedBackToProgressUnit ? { ...u, cleanStatus: 'in_progress' } : u
-        )
-      );
+      setRoomUnits((prev) => {
+        const nextUnits = prev.map((u) => {
+          if (u.id !== movedBackToProgressUnit) return u;
+          const nextUnit: RoomOperationalUnit = { ...u, cleanStatus: 'in_progress' };
+          persistCollectionItem('roomUnits', nextUnit.id, nextUnit);
+          return nextUnit;
+        });
+        syncRoomCatalogFromUnits(nextUnits);
+        return nextUnits;
+      });
     }
   };
 
@@ -7112,7 +7593,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setExpressTurnovers((prev) =>
       prev.map((job) => {
         if (job.id !== jobId) return job;
-        return {
+        const updatedJob: ExpressTurnoverJob = {
           ...job,
           status: 'completed',
           completedAt: nowFull,
@@ -7122,6 +7603,8 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             completedAt: s.completedAt || nowTime,
           })),
         };
+        persistCollectionItem('expressTurnovers', updatedJob.id, updatedJob);
+        return updatedJob;
       })
     );
 
@@ -7142,6 +7625,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       serviceTag,
     };
     setGuestChatMessages((prev) => [...prev, msg]);
+    if (isStaffLoggedIn) persistCollectionItem('guestChatMessages', msg.id, msg);
 
     // Dispatch operational alert to super_admin, admin, hotel_manager, and receptionist
     dispatchOperationalAlert({
@@ -7154,18 +7638,17 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     // Automated Reception reply acknowledgment
     setTimeout(() => {
-      setGuestChatMessages((prev) => [
-        ...prev,
-        {
-          id: 'reply-' + Date.now(),
-          sender: 'receptionist',
-          roomNumber: room,
-          guestName: 'Bikash (Front Desk)',
-          text: `Namaste ${guest}! We have received your request regarding: "${text}". Our team has dispatched assistance to ${room}.`,
-          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          serviceTag,
-        },
-      ]);
+      const ackMsg: CSRChatMessage = {
+        id: 'reply-' + Date.now(),
+        sender: 'receptionist',
+        roomNumber: room,
+        guestName: 'Bikash (Front Desk)',
+        text: `Namaste ${guest}! We have received your request regarding: "${text}". Our team has dispatched assistance to ${room}.`,
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        serviceTag,
+      };
+      setGuestChatMessages((prev) => [...prev, ackMsg]);
+      if (isStaffLoggedIn) persistCollectionItem('guestChatMessages', ackMsg.id, ackMsg);
     }, 1200);
   };
 
@@ -7181,6 +7664,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       serviceTag: 'front_desk',
     };
     setGuestChatMessages((prev) => [...prev, msg]);
+    if (isStaffLoggedIn) persistCollectionItem('guestChatMessages', msg.id, msg);
     showToast('Intercom Message Sent', `Delivered to ${roomNumber}`);
   };
 
@@ -7312,7 +7796,9 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       prev.map((c) => {
         if (c.code === cleanCode) {
           found = true;
-          return { ...c, timesUsed: c.timesUsed + 1 };
+          const updated = { ...c, timesUsed: c.timesUsed + 1 };
+          if (isStaffLoggedIn) persistCollectionItem('coupons', updated.id, updated);
+          return updated;
         }
         return c;
       })
@@ -7350,6 +7836,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setRoomServiceRequests((prev) => [newRequest, ...prev]);
+    if (isStaffLoggedIn) persistCollectionItem('roomServiceRequests', newRequest.id, newRequest);
 
     const itemSummary = items.map((i) => `${i.quantity}x ${i.name}`).join(', ');
     dispatchOperationalAlert({
@@ -7389,16 +7876,17 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         : undefined;
 
     setRoomServiceRequests((prev) =>
-      prev.map((req) =>
-        req.id === requestId
-          ? {
-              ...req,
-              status,
-              assignedHousekeeper: assignedHousekeeper || req.assignedHousekeeper,
-              completedAt: completedAt || req.completedAt,
-            }
-          : req
-      )
+      prev.map((req) => {
+        if (req.id !== requestId) return req;
+        const updated: RoomServiceRequest = {
+          ...req,
+          status,
+          assignedHousekeeper: assignedHousekeeper || req.assignedHousekeeper,
+          completedAt: completedAt || req.completedAt,
+        };
+        persistCollectionItem('roomServiceRequests', updated.id, updated);
+        return updated;
+      })
     );
 
     if (target) {
@@ -7451,6 +7939,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         isActive: true,
       };
       setVipGuestProfiles((prev) => prev.map((v) => (v.id === existing.id ? updated : v)));
+      persistCollectionItem('vipProfiles', updated.id, updated);
       addAuditLog('VIP Profile Updated', 'booking', `Updated VIP flag (${formatVipTierLabel(tier)}) for ${cleanName}.`);
       showToast('VIP Profile Updated', `${cleanName} flagged as ${formatVipTierLabel(tier)}. Check-in alerts active.`, 'success');
       return updated;
@@ -7472,6 +7961,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     setVipGuestProfiles((prev) => [created, ...prev]);
+    persistCollectionItem('vipProfiles', created.id, created);
     addAuditLog('Guest Flagged as VIP', 'booking', `Flagged ${cleanName} (${formatVipTierLabel(tier)}) for special arrival alerts.`);
     showToast('VIP Guest Flagged', `${cleanName} labeled as ${formatVipTierLabel(tier)}. Staff will be alerted on next check-in.`, 'success');
     return created;
@@ -7480,7 +7970,12 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const toggleVipGuestActive: HotelContextType['toggleVipGuestActive'] = (vipId) => {
     const target = vipGuestProfiles.find((v) => v.id === vipId);
     setVipGuestProfiles((prev) =>
-      prev.map((v) => (v.id === vipId ? { ...v, isActive: !v.isActive } : v))
+      prev.map((v) => {
+        if (v.id !== vipId) return v;
+        const nextVip = { ...v, isActive: !v.isActive };
+        persistCollectionItem('vipProfiles', nextVip.id, nextVip);
+        return nextVip;
+      })
     );
     if (target) {
       showToast(
@@ -7494,6 +7989,7 @@ export const HotelProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const removeVipGuestFlag: HotelContextType['removeVipGuestFlag'] = (vipId) => {
     const target = vipGuestProfiles.find((v) => v.id === vipId);
     setVipGuestProfiles((prev) => prev.filter((v) => v.id !== vipId));
+    removeCollectionItem('vipProfiles', vipId);
     if (target) {
       addAuditLog('VIP Flag Removed', 'booking', `Removed VIP label for ${target.guestName}.`);
       showToast('VIP Flag Removed', `${target.guestName} removed from VIP watchlist.`, 'info');

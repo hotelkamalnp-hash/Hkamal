@@ -21,6 +21,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { useHotel } from '../context/HotelContext';
+import { apiUrl } from '../utils/apiClient';
 
 export type NeighborhoodCategory = 'all' | 'landmarks' | 'restaurants' | 'transit';
 
@@ -258,7 +259,7 @@ export const NeighborhoodGuide: React.FC = () => {
     let active = true;
     const loadConfig = async () => {
       try {
-        const res = await fetch('/api/maps/config');
+        const res = await fetch(apiUrl('/api/maps/config'));
         if (res.ok) {
           const data = await res.json();
           if (active && data?.apiKey) {
@@ -281,7 +282,7 @@ export const NeighborhoodGuide: React.FC = () => {
     setIsLoadingPlaces(true);
     setPlacesError('');
     try {
-      const res = await fetch('/api/neighborhood/places', {
+      const res = await fetch(apiUrl('/api/neighborhood/places'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -141,11 +141,13 @@ export const DynamicInvoicingStudio: React.FC = () => {
     }
 
     // Linked room-service / dining orders for this guest or room
+    const normRoom = (s?: string) => (s || '').trim().toLowerCase().replace(/^room\s+/i, '').trim();
+    const targetRoomNorm = normRoom(booking.assignedRoomNumber);
     const linkedOrders = restaurantOrders.filter((ord) => {
       if (ord.status === 'cancelled') return false;
       const roomMatch =
-        booking.assignedRoomNumber &&
-        ord.roomNumber.toLowerCase().includes(booking.assignedRoomNumber.toLowerCase());
+        Boolean(targetRoomNorm) &&
+        (normRoom(ord.roomNumber) === targetRoomNorm || normRoom(ord.tableOrRoomNo) === targetRoomNorm);
       const codeMatch = ord.tableOrRoomNo === booking.bookingCode;
       const guestMatch = ord.guestName.toLowerCase() === booking.guestName.toLowerCase();
       return Boolean(roomMatch || codeMatch || guestMatch);

@@ -18,6 +18,7 @@ import { NewBookingAlertModal } from './components/Common/NewBookingAlertModal';
 import { AlertTriangle, X } from 'lucide-react';
 
 import { useHotel } from './context/HotelContext';
+import { apiUrl } from './utils/apiClient';
 
 function HotelAppContent() {
   const [currentView, setCurrentView] = useState<'guest' | 'dashboard' | 'in_room_guest'>('guest');
@@ -52,7 +53,7 @@ function HotelAppContent() {
       if (paymentParam === 'esewa_success') {
         const encodedData = url.searchParams.get('data') || '';
         if (encodedData) {
-          const res = await fetch('/api/payments/esewa/verify', {
+          const res = await fetch(apiUrl('/api/payments/esewa/verify'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ data: encodedData }),
@@ -78,7 +79,7 @@ function HotelAppContent() {
       } else if (paymentParam === 'khalti_callback') {
         const pidx = url.searchParams.get('pidx') || '';
         if (pidx) {
-          const res = await fetch('/api/payments/khalti/verify', {
+          const res = await fetch(apiUrl('/api/payments/khalti/verify'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ pidx }),
@@ -155,7 +156,7 @@ function HotelAppContent() {
         </div>
       )}
 
-      {/* Operational Role Switcher Bar: DEV-only debugging tool, disabled in production */}
+      {/* Operational Role Switcher Bar: DEV-only debugging tool, disabled & tree-shaken in production */}
       {import.meta.env.DEV && isStaffLoggedIn && currentView === 'dashboard' && (
         <RoleSwitcherBar currentView={currentView} setCurrentView={setCurrentView} />
       )}

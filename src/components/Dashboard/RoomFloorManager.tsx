@@ -28,8 +28,14 @@ export const RoomFloorManager: React.FC = () => {
     deleteRoomUnit,
     rooms,
     themeConfig,
-    showToast
+    showToast,
+    activeRole,
+    activeUser
   } = useHotel();
+
+  const canManageRooms =
+    activeRole === 'super_admin' ||
+    Boolean(activeUser?.permissions?.includes('all_access') || activeUser?.permissions?.includes('manage_rooms'));
 
   // Filter & Search states
   const [selectedFloorFilter, setSelectedFloorFilter] = useState<string>('all');
@@ -165,28 +171,30 @@ export const RoomFloorManager: React.FC = () => {
             </p>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => setIsAddFloorOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-stone-300 dark:border-stone-700 bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 dark:hover:bg-stone-700 text-stone-800 dark:text-stone-200 transition cursor-pointer"
-            >
-              <Layers className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-              <span>Add New Floor</span>
-            </button>
+          {canManageRooms && (
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setIsAddFloorOpen(true)}
+                className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-stone-300 dark:border-stone-700 bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 dark:hover:bg-stone-700 text-stone-800 dark:text-stone-200 transition cursor-pointer"
+              >
+                <Layers className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                <span>Add New Floor</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setRoomFloor(floors[0] || '1st Floor');
-                setIsAddRoomOpen(true);
-              }}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-amber-700 hover:bg-amber-800 text-white shadow-sm transition cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add Room Unit</span>
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRoomFloor(floors[0] || '1st Floor');
+                  setIsAddRoomOpen(true);
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-amber-700 hover:bg-amber-800 text-white shadow-sm transition cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add Room Unit</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Operational Statistics */}
@@ -258,18 +266,20 @@ export const RoomFloorManager: React.FC = () => {
                   {floor}
                   <span className="ml-1.5 text-[10px] font-mono text-stone-400">({count})</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => handleDeleteFloor(floor)}
-                  title={confirmDeleteFloor === floor ? `Click again to delete "${floor}"` : `Delete floor "${floor}"`}
-                  className={`p-1 rounded transition cursor-pointer ml-1 text-[10px] font-bold ${
-                    confirmDeleteFloor === floor
-                      ? 'bg-rose-600 text-white px-2'
-                      : 'text-stone-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/60'
-                  }`}
-                >
-                  {confirmDeleteFloor === floor ? 'Delete?' : <Trash2 className="w-3 h-3" />}
-                </button>
+                {canManageRooms && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteFloor(floor)}
+                    title={confirmDeleteFloor === floor ? `Click again to delete "${floor}"` : `Delete floor "${floor}"`}
+                    className={`p-1 rounded transition cursor-pointer ml-1 text-[10px] font-bold ${
+                      confirmDeleteFloor === floor
+                        ? 'bg-rose-600 text-white px-2'
+                        : 'text-stone-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/60'
+                    }`}
+                  >
+                    {confirmDeleteFloor === floor ? 'Delete?' : <Trash2 className="w-3 h-3" />}
+                  </button>
+                )}
               </div>
             );
           })}
@@ -387,37 +397,41 @@ export const RoomFloorManager: React.FC = () => {
                         )}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setEditingUnit(unit)}
-                            className="p-1.5 rounded hover:bg-stone-200 dark:hover:bg-stone-800 text-stone-600 dark:text-stone-300 transition cursor-pointer"
-                            title="Edit room configuration"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteRoom(unit)}
-                            disabled={unit.occupancyStatus === 'occupied'}
-                            className={`p-1.5 rounded transition cursor-pointer text-[10px] font-bold ${
-                              unit.occupancyStatus === 'occupied'
-                                ? 'opacity-30 cursor-not-allowed text-stone-400'
-                                : confirmDeleteUnitId === unit.id
-                                ? 'bg-rose-600 text-white px-2'
-                                : 'hover:bg-rose-50 dark:hover:bg-rose-950/60 text-stone-500 hover:text-rose-600'
-                            }`}
-                            title={
-                              unit.occupancyStatus === 'occupied'
-                                ? 'Cannot delete occupied room'
-                                : confirmDeleteUnitId === unit.id
-                                ? `Click again to confirm removing Room ${unit.roomNumber}`
-                                : 'Delete room unit'
-                            }
-                          >
-                            {confirmDeleteUnitId === unit.id ? 'Confirm?' : <Trash2 className="w-3.5 h-3.5" />}
-                          </button>
-                        </div>
+                        {canManageRooms ? (
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingUnit(unit)}
+                              className="p-1.5 rounded hover:bg-stone-200 dark:hover:bg-stone-800 text-stone-600 dark:text-stone-300 transition cursor-pointer"
+                              title="Edit room configuration"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteRoom(unit)}
+                              disabled={unit.occupancyStatus === 'occupied'}
+                              className={`p-1.5 rounded transition cursor-pointer text-[10px] font-bold ${
+                                unit.occupancyStatus === 'occupied'
+                                  ? 'opacity-30 cursor-not-allowed text-stone-400'
+                                  : confirmDeleteUnitId === unit.id
+                                  ? 'bg-rose-600 text-white px-2'
+                                  : 'hover:bg-rose-50 dark:hover:bg-rose-950/60 text-stone-500 hover:text-rose-600'
+                              }`}
+                              title={
+                                unit.occupancyStatus === 'occupied'
+                                  ? 'Cannot delete occupied room'
+                                  : confirmDeleteUnitId === unit.id
+                                  ? `Click again to confirm removing Room ${unit.roomNumber}`
+                                  : 'Delete room unit'
+                              }
+                            >
+                              {confirmDeleteUnitId === unit.id ? 'Confirm?' : <Trash2 className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-[10px] font-mono text-stone-400">Read Only</span>
+                        )}
                       </td>
                     </tr>
                   );

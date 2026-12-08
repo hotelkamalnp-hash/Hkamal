@@ -42,6 +42,7 @@ import {
 
 import { EmailSmtpSettingsCard } from './EmailSmtpSettingsCard';
 import { DatabaseStorageManagementCard } from './DatabaseStorageManagementCard';
+import { OtaChannelManagerPanel } from './OtaChannelManagerPanel';
 
 interface CmsManagerPanelProps {
   onNavigateTab: (
@@ -62,6 +63,7 @@ type CmsSectionTab =
   | 'branding_palette'
   | 'sections_copy'
   | 'rates_contact'
+  | 'ota_channels'
   | 'email_smtp'
   | 'database_storage'
   | 'collections';
@@ -462,6 +464,7 @@ export const CmsManagerPanel: React.FC<CmsManagerPanelProps> = ({
             { id: 'branding_palette', label: 'Brand, Palette & Footer', badge: dirtyBrandPalette ? 1 : null },
             { id: 'sections_copy', label: 'Sections, Dining & Map', badge: dirtyVisibility || dirtyHighlights || dirtyDiningRooms || dirtyHeritage || dirtyLocation || dirtyReviewsFaqCopy ? '!' : null },
             { id: 'rates_contact', label: 'Rates, Tax & Contacts', badge: dirtyRates || dirtyContacts ? '!' : null },
+            { id: 'ota_channels', label: 'Booking Sites & OTA API', badge: null },
             { id: 'email_smtp', label: 'Email & SMTP Verification', badge: null },
             { id: 'database_storage', label: 'Database & Supabase Storage', badge: null },
             { id: 'collections', label: `Amenities, Reviews & FAQs (${amenities.length + reviews.length + faqs.length})`, badge: null },
@@ -2223,6 +2226,13 @@ export const CmsManagerPanel: React.FC<CmsManagerPanelProps> = ({
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* MODULE 5B: BOOKING SITES, FOOTER BADGES & OTA CHANNEL API */}
+      {showBlock('ota_channels') && (
+        <div className="pt-2 border-t border-stone-200 dark:border-stone-800">
+          <OtaChannelManagerPanel />
         </div>
       )}
 

@@ -4,11 +4,16 @@ on:
   push:
     branches:
       - main
+      - master
   workflow_dispatch:
+
+concurrency:
+  group: 'cpanel-deploy'
+  cancel-in-progress: true
 
 jobs:
   build-and-deploy:
-    name: Build & Deploy to cPanel
+    name: Build & Deploy Directly to cPanel
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -16,59 +21,198 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20 LTS
+      - name: Setup Node.js 22 LTS
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci || npm install --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
 
       - name: Run Security & Integrity Verification
         run: npx tsx tests/p0-security.test.ts
 
-      - name: Build Production Client
+      - name: Build Production Bundle
         run: npm run build
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL || secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY || vars.SUPABASE_ANON_KEY }}
+          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY || vars.VITE_GOOGLE_MAPS_API_KEY || secrets.GOOGLE_MAPS_API_KEY || vars.GOOGLE_MAPS_API_KEY }}
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
 
-      - name: Prepare Deployment Bundle
+      - name: Prepare cPanel Deployment Bundle
+        id: prep
+        env:
+          CP_USER: ${{ secrets.CPANEL_USERNAME || secrets.CPANEL_FTP_USERNAME }}
+          RAW_DIR: ${{ secrets.CPANEL_DEPLOY_FOLDER || secrets.CPANEL_TARGET_DIR || 'public_html' }}
         run: |
+          rm -rf release_bundle /tmp/kamal-deploy.zip
           mkdir -p release_bundle/tmp
           touch release_bundle/tmp/restart.txt
 
-          # Copy compiled client dist
+          # Copy compiled Vite client both to root (Apache static fallback) and dist/ (Node.js server.ts)
           cp -r dist release_bundle/
+          cp -r dist/. release_bundle/
+          cp release_bundle/index.html release_bundle/404.html || true
 
-          # Copy server runtime
+          # Copy Node.js server runtime & configs (preserving any existing .env, .kamal-pms.db*, and uploads on cPanel)
           cp -r server release_bundle/
           cp -r src release_bundle/
           cp package.json release_bundle/
-          cp package-lock.json release_bundle/
+          if [ -f package-lock.json ]; then cp package-lock.json release_bundle/; fi
           cp tsconfig.json release_bundle/
           cp vite.config.ts release_bundle/
           cp server.ts release_bundle/
-          cp supabase_schema.sql release_bundle/
-          
-          # Copy cPanel htaccess if present
+          if [ -f supabase_schema.sql ]; then cp supabase_schema.sql release_bundle/; fi
+          if [ -d supabase ]; then cp -r supabase release_bundle/; fi
+
+          # Copy cPanel .htaccess if present
           if [ -f .htaccess ]; then
             cp .htaccess release_bundle/
           fi
 
-          echo "Deployment bundle prepared successfully."
+          # Normalize deployment folder for both cPanel API and FTPS (trailing slash required by FTP-Deploy-Action)
+          CLEAN_DIR=$(printf '%s' "$RAW_DIR" | sed -E "s#^/home/${CP_USER}/?##; s#^/home/[^/]+/?##; s#^/+##; s#/+\$##")
+          if [ -z "$CLEAN_DIR" ]; then
+            CLEAN_DIR="public_html"
+          fi
+          echo "clean_dir=${CLEAN_DIR}" >> "$GITHUB_OUTPUT"
+          echo "ftp_dir=${CLEAN_DIR}/" >> "$GITHUB_OUTPUT"
 
-      - name: Deploy to cPanel via FTPS
+          # Create zip archive for single-request cPanel HTTPS API upload
+          (cd release_bundle && zip -rq /tmp/kamal-deploy.zip .)
+          echo "Deployment bundle prepared ($(du -h /tmp/kamal-deploy.zip | cut -f1))."
+
+      - name: Deploy to cPanel via HTTPS API (API Token / Panel Auth)
+        id: cpanel_api_deploy
+        if: ${{ (secrets.CPANEL_HOST != '' || secrets.CPANEL_FTP_SERVER != '') && (secrets.CPANEL_USERNAME != '' || secrets.CPANEL_FTP_USERNAME != '') && (secrets.CPANEL_API_TOKEN != '' || secrets.CPANEL_PASSWORD != '') }}
+        continue-on-error: ${{ secrets.CPANEL_PASSWORD != '' || secrets.CPANEL_FTP_PASSWORD != '' }}
+        env:
+          RAW_HOST: ${{ secrets.CPANEL_HOST || secrets.CPANEL_FTP_SERVER }}
+          CP_USER: ${{ secrets.CPANEL_USERNAME || secrets.CPANEL_FTP_USERNAME }}
+          CP_PASS: ${{ secrets.CPANEL_PASSWORD || secrets.CPANEL_FTP_PASSWORD }}
+          CP_TOKEN: ${{ secrets.CPANEL_API_TOKEN }}
+          CLEAN_DIR: ${{ steps.prep.outputs.clean_dir }}
+        run: |
+          set -euo pipefail
+
+          CLEAN_HOST=$(printf '%s' "$RAW_HOST" | sed -E 's#^https?://##; s#^ftps?://##; s#/.*$##; s#:[0-9]+$##')
+
+          AUTH_ARGS=()
+          if [ -n "$CP_TOKEN" ]; then
+            AUTH_ARGS=(-H "Authorization: cpanel ${CP_USER}:${CP_TOKEN}")
+          else
+            AUTH_ARGS=(-u "${CP_USER}:${CP_PASS}")
+          fi
+
+          echo "Deploying to host: ${CLEAN_HOST}:2083 -> folder: ${CLEAN_DIR}"
+
+          # 1. Ensure deployment folder hierarchy exists
+          IFS='/' read -ra DIR_PARTS <<< "$CLEAN_DIR"
+          CUR_PARENT=""
+          for PART in "${DIR_PARTS[@]}"; do
+            [ -z "$PART" ] && continue
+            curl -sS -k -G \
+              "${AUTH_ARGS[@]}" \
+              --data-urlencode "cpanel_jsonapi_user=${CP_USER}" \
+              --data-urlencode "cpanel_jsonapi_apiversion=2" \
+              --data-urlencode "cpanel_jsonapi_module=Fileman" \
+              --data-urlencode "cpanel_jsonapi_func=mkdir" \
+              --data-urlencode "path=${CUR_PARENT}" \
+              --data-urlencode "name=${PART}" \
+              --data-urlencode "permissions=0755" \
+              "https://${CLEAN_HOST}:2083/json-api/cpanel" >/dev/null || true
+            if [ -z "$CUR_PARENT" ]; then
+              CUR_PARENT="$PART"
+            else
+              CUR_PARENT="${CUR_PARENT}/${PART}"
+            fi
+          done
+
+          # 2. Upload zip archive directly via cPanel UAPI Fileman::upload_files
+          UPLOAD_RESP=$(curl -sS -k -w "\n%{http_code}" \
+            "${AUTH_ARGS[@]}" \
+            -F "dir=${CLEAN_DIR}" \
+            -F "overwrite=1" \
+            -F "file-1=@/tmp/kamal-deploy.zip" \
+            "https://${CLEAN_HOST}:2083/execute/Fileman/upload_files")
+
+          HTTP_CODE=$(printf '%s\n' "$UPLOAD_RESP" | tail -n1)
+          BODY=$(printf '%s\n' "$UPLOAD_RESP" | sed '$d')
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::cPanel upload failed (HTTP $HTTP_CODE): $BODY"
+            exit 1
+          fi
+
+          UPLOAD_OK=$(printf '%s' "$BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); print(1 if d.get('status')==1 else 0)" 2>/dev/null || echo "0")
+          if [ "$UPLOAD_OK" != "1" ]; then
+            echo "::error::cPanel Fileman::upload_files rejected upload: $BODY"
+            exit 1
+          fi
+
+          # 3. Extract archive inside deployment folder via cPanel API 2 Fileman::fileop
+          EXTRACT_RESP=$(curl -sS -k -G \
+            "${AUTH_ARGS[@]}" \
+            --data-urlencode "cpanel_jsonapi_user=${CP_USER}" \
+            --data-urlencode "cpanel_jsonapi_apiversion=2" \
+            --data-urlencode "cpanel_jsonapi_module=Fileman" \
+            --data-urlencode "cpanel_jsonapi_func=fileop" \
+            --data-urlencode "op=extract" \
+            --data-urlencode "sourcefiles=${CLEAN_DIR}/kamal-deploy.zip" \
+            --data-urlencode "destfiles=${CLEAN_DIR}" \
+            --data-urlencode "overwrite=1" \
+            --data-urlencode "doubledecode=0" \
+            "https://${CLEAN_HOST}:2083/json-api/cpanel")
+
+          EXTRACT_ERR=$(printf '%s' "$EXTRACT_RESP" | python3 -c "import sys,json; d=json.load(sys.stdin).get('cpanelresult',{}); print(d.get('error','') or '')" 2>/dev/null || echo "")
+          if [ -n "$EXTRACT_ERR" ]; then
+            echo "::error::cPanel extract failed: $EXTRACT_RESP"
+            exit 1
+          fi
+
+          # 4. Remove uploaded temporary archive
+          curl -sS -k -G \
+            "${AUTH_ARGS[@]}" \
+            --data-urlencode "cpanel_jsonapi_user=${CP_USER}" \
+            --data-urlencode "cpanel_jsonapi_apiversion=2" \
+            --data-urlencode "cpanel_jsonapi_module=Fileman" \
+            --data-urlencode "cpanel_jsonapi_func=fileop" \
+            --data-urlencode "op=unlink" \
+            --data-urlencode "sourcefiles=${CLEAN_DIR}/kamal-deploy.zip" \
+            --data-urlencode "doubledecode=0" \
+            "https://${CLEAN_HOST}:2083/json-api/cpanel" >/dev/null || true
+
+          echo "cPanel HTTPS API deployment succeeded to ${CLEAN_DIR}!"
+
+      - name: Fallback Deploy to cPanel via FTPS
+        if: ${{ steps.cpanel_api_deploy.outcome != 'success' && (secrets.CPANEL_PASSWORD != '' || secrets.CPANEL_FTP_PASSWORD != '') }}
         uses: SamKirkland/FTP-Deploy-Action@v4.3.5
         with:
-          server: ${{ secrets.CPANEL_FTP_SERVER }}
-          username: ${{ secrets.CPANEL_FTP_USERNAME }}
-          password: ${{ secrets.CPANEL_FTP_PASSWORD }}
-          server-dir: ${{ secrets.CPANEL_TARGET_DIR || 'public_html/' }}
+          server: ${{ secrets.CPANEL_HOST || secrets.CPANEL_FTP_SERVER }}
+          username: ${{ secrets.CPANEL_USERNAME || secrets.CPANEL_FTP_USERNAME }}
+          password: ${{ secrets.CPANEL_PASSWORD || secrets.CPANEL_FTP_PASSWORD }}
+          server-dir: ${{ steps.prep.outputs.ftp_dir }}
           local-dir: release_bundle/
           protocol: ftps
-          security: strict
+          security: loose
           exclude: |
             **/.git*
             **/.git*/**
             **/node_modules/**
             .env
             .kamal-pms.db*
+            uploads/**
+            public/uploads/**
+
+      - name: Verify Deployment Configuration
+        if: ${{ steps.cpanel_api_deploy.outcome != 'success' && secrets.CPANEL_PASSWORD == '' && secrets.CPANEL_FTP_PASSWORD == '' }}
+        run: |
+          echo "::error::Missing cPanel deployment secrets. Add CPANEL_HOST, CPANEL_USERNAME, CPANEL_API_TOKEN (and/or CPANEL_PASSWORD), and CPANEL_DEPLOY_FOLDER in GitHub Repository Secrets."
+          exit 1

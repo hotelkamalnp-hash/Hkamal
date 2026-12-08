@@ -10,6 +10,7 @@ import {
   Mountain,
   Wind,
 } from 'lucide-react';
+import { apiUrl } from '../../utils/apiClient';
 
 interface GroundedSource {
   title: string;
@@ -72,7 +73,7 @@ export const LocalEventsKathmanduWidget: React.FC<LocalEventsKathmanduWidgetProp
     setIsLoading(true);
     setError('');
     try {
-      const response = await fetch('/api/local-guide/kathmandu', {
+      const response = await fetch(apiUrl('/api/local-guide/kathmandu'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ focus: selectedFocus }),

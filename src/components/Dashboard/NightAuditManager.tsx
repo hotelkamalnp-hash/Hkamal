@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useHotel } from '../../context/HotelContext';
 import { convertPrice, formatCurrency } from '../../utils/theme';
+import { apiFetch } from '../../utils/apiClient';
 import {
   Moon,
   CheckCircle,
@@ -70,7 +71,7 @@ export const NightAuditManager: React.FC = () => {
   const fetchDailyAccounting = async () => {
     setLoadingLive(true);
     try {
-      const res = await fetch('/api/accounting/summary?range=daily', { credentials: 'include' });
+      const res = await apiFetch('/api/accounting/summary?range=daily');
       const data = await res.json().catch(() => null);
       if (res.ok && data?.ok && data?.report) {
         const rep = data.report;

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useHotel } from '../../context/HotelContext';
 import { AccountingPeriod, ExpenseRecord } from '../../types/hotel';
 import { formatCurrency, convertPrice, getThemeClasses } from '../../utils/theme';
+import { apiFetch } from '../../utils/apiClient';
 import {
   TrendingUp,
   DollarSign,
@@ -16,6 +17,7 @@ import {
   RefreshCw,
   FileCheck2,
   AlertTriangle,
+  Download,
 } from 'lucide-react';
 
 interface RealFinancialReport {
@@ -63,8 +65,13 @@ interface IrdLogEntry {
 }
 
 export const AccountingFinancialReports: React.FC = () => {
-  const { invoices, themeConfig, currentCurrency, showToast } = useHotel();
+  const { invoices, themeConfig, currentCurrency, showToast, activeRole, activeUser } = useHotel();
   const themeClasses = getThemeClasses(themeConfig.palette);
+  const canSubmitIrd =
+    activeRole === 'super_admin' ||
+    Boolean(activeUser?.permissions?.includes('all_access') || activeUser?.permissions?.includes('view_finances'));
+  const canExportReports =
+    canSubmitIrd || Boolean(activeUser?.permissions?.includes('export_reports'));
 
   const [selectedPeriod, setSelectedPeriod] = useState<AccountingPeriod>('monthly');
   const [report, setReport] = useState<RealFinancialReport | null>(null);
@@ -85,9 +92,9 @@ export const AccountingFinancialReports: React.FC = () => {
     setLoading(true);
     try {
       const [summaryRes, reconRes, irdRes] = await Promise.all([
-        fetch(`/api/accounting/summary?range=${encodeURIComponent(period)}`, { credentials: 'include' }),
-        fetch('/api/payments/reconcile', { credentials: 'include' }),
-        fetch('/api/accounting/ird-cbms/logs', { credentials: 'include' }),
+        apiFetch(`/api/accounting/summary?range=${encodeURIComponent(period)}`),
+        apiFetch('/api/payments/reconcile'),
+        canSubmitIrd ? apiFetch('/api/accounting/ird-cbms/logs') : Promise.resolve(new Response(JSON.stringify({ ok: false }), { status: 403 })),
       ]);
       const summaryJson = await summaryRes.json().catch(() => null);
       if (summaryRes.ok && summaryJson?.ok && summaryJson?.report) {
@@ -112,6 +119,14 @@ export const AccountingFinancialReports: React.FC = () => {
     fetchAccountingData(selectedPeriod);
   }, [selectedPeriod, invoices.length]);
 
+  useEffect(() => {
+    const onAccountingUpdate = () => {
+      void fetchAccountingData(selectedPeriod);
+    };
+    window.addEventListener('kamal-accounting-updated', onAccountingUpdate);
+    return () => window.removeEventListener('kamal-accounting-updated', onAccountingUpdate);
+  }, [selectedPeriod, canSubmitIrd]);
+
   const handleAddExpense = async (e: React.FormEvent) => {
     e.preventDefault();
     const amountNum = Number(expAmountUSD);
@@ -121,10 +136,9 @@ export const AccountingFinancialReports: React.FC = () => {
     }
     setSavingExpense(true);
     try {
-      const res = await fetch('/api/accounting/expenses', {
+      const res = await apiFetch('/api/accounting/expenses', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           category: expCategory,
           description: expDescription.trim(),
@@ -152,13 +166,15 @@ export const AccountingFinancialReports: React.FC = () => {
 
   const handleDeleteExpense = async (expenseId: string) => {
     try {
-      const res = await fetch(`/api/accounting/expenses/${encodeURIComponent(expenseId)}`, {
+      const res = await apiFetch(`/api/accounting/expenses/${encodeURIComponent(expenseId)}`, {
         method: 'DELETE',
-        credentials: 'include',
       });
       if (res.ok) {
         showToast('Expense Deleted', 'Operating expense removed from ledger.', 'info');
         await fetchAccountingData(selectedPeriod);
+      } else {
+        const data = await res.json().catch(() => ({}));
+        showToast('Delete Failed', data?.error || 'Unable to delete expense.', 'error');
       }
     } catch {
       showToast('Error', 'Unable to delete expense.', 'error');
@@ -168,10 +184,9 @@ export const AccountingFinancialReports: React.FC = () => {
   const handleSubmitIrd = async (invoiceId: string) => {
     setSubmittingIrdId(invoiceId);
     try {
-      const res = await fetch('/api/accounting/ird-cbms/submit', {
+      const res = await apiFetch('/api/accounting/ird-cbms/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({ invoiceId }),
       });
       const data = await res.json().catch(() => ({}));
@@ -275,6 +290,41 @@ export const AccountingFinancialReports: React.FC = () => {
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
+          {canExportReports && (
+            <button
+              type="button"
+              onClick={() => {
+                const rows = [
+                  ['Metric', 'Amount (USD)', `Display (${currentCurrency})`],
+                  ['Room Stay Revenue', data.roomStayRevenueUSD.toFixed(2), formatCurrency(convertPrice(data.roomStayRevenueUSD, currentCurrency, themeConfig.exchangeRates), currentCurrency)],
+                  ['Restaurant & Dining Revenue', data.restaurantRevenueUSD.toFixed(2), formatCurrency(convertPrice(data.restaurantRevenueUSD, currentCurrency, themeConfig.exchangeRates), currentCurrency)],
+                  ['Services & Add-ons', data.servicesRevenueUSD.toFixed(2), formatCurrency(convertPrice(data.servicesRevenueUSD, currentCurrency, themeConfig.exchangeRates), currentCurrency)],
+                  ['Gross Revenue', data.totalGrossRevenueUSD.toFixed(2), formatCurrency(convertPrice(data.totalGrossRevenueUSD, currentCurrency, themeConfig.exchangeRates), currentCurrency)],
+                  ['Discounts Given', data.discountsGivenUSD.toFixed(2), formatCurrency(convertPrice(data.discountsGivenUSD, currentCurrency, themeConfig.exchangeRates), currentCurrency)],
+                  ['Service Charge', data.serviceChargeCollectedUSD.toFixed(2), formatCurrency(convertPrice(data.serviceChargeCollectedUSD, currentCurrency, themeConfig.exchangeRates), currentCurrency)],
+                  ['VAT Collected', data.taxCollectedUSD.toFixed(2), formatCurrency(convertPrice(data.taxCollectedUSD, currentCurrency, themeConfig.exchangeRates), currentCurrency)],
+                  ['Operating Expenses', data.expensesUSD.toFixed(2), formatCurrency(convertPrice(data.expensesUSD, currentCurrency, themeConfig.exchangeRates), currentCurrency)],
+                  ['Net Operating Income', data.netOperatingIncomeUSD.toFixed(2), formatCurrency(convertPrice(data.netOperatingIncomeUSD, currentCurrency, themeConfig.exchangeRates), currentCurrency)],
+                ];
+                const csv = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
+                const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `kamal-hotel-pnl-${selectedPeriod}-${new Date().toISOString().slice(0, 10)}.csv`;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                showToast('Report Exported', `Exported ${selectedPeriod} P&L statement CSV.`, 'success');
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 hover:bg-stone-100 dark:hover:bg-stone-800 text-xs font-semibold text-stone-700 dark:text-stone-200 cursor-pointer"
+              title="Export P&L Statement as CSV"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export CSV</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -630,14 +680,18 @@ export const AccountingFinancialReports: React.FC = () => {
                       )}
                     </td>
                     <td className="py-2.5 px-3 text-right">
-                      <button
-                        type="button"
-                        disabled={submittingIrdId === inv.id}
-                        onClick={() => handleSubmitIrd(inv.id)}
-                        className="px-2.5 py-1 rounded bg-stone-900 dark:bg-amber-700 hover:bg-stone-800 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-                      >
-                        {submittingIrdId === inv.id ? 'Syncing...' : 'Sync IRD CBMS'}
-                      </button>
+                      {canSubmitIrd ? (
+                        <button
+                          type="button"
+                          disabled={submittingIrdId === inv.id}
+                          onClick={() => handleSubmitIrd(inv.id)}
+                          className="px-2.5 py-1 rounded bg-stone-900 dark:bg-amber-700 hover:bg-stone-800 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {submittingIrdId === inv.id ? 'Syncing...' : 'Sync IRD CBMS'}
+                        </button>
+                      ) : (
+                        <span className="text-[10px] font-mono text-stone-400">Finance Admin Only</span>
+                      )}
                     </td>
                   </tr>
                 );

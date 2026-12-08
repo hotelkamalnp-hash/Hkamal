@@ -18,6 +18,10 @@
     color-scheme: dark;
   }
   
+  html {
+    font-size: 17px;
+  }
+
   html, body {
     font-family: var(--font-sans);
     background-color: #FAF7F2;
@@ -141,7 +145,6 @@
     display: block !important;
     position: static !important;
     width: 100% !important;
-    max-width: 100% !important;
     margin: 0 auto !important;
     padding: 0 !important;
     background: #ffffff !important;
@@ -199,6 +202,14 @@
   }
 
   /* Isolate and display only printable cards (invoice, voucher, keycard, slip) */
+  body:not(.kamal-print-mode):has(#printable-invoice-area) *,
+  body:not(.kamal-print-mode):has(#printable-voucher-area) *,
+  body:not(.kamal-print-mode):has(#printable-keycard-area) *,
+  body:not(.kamal-print-mode):has(#printable-digital-keycard) *,
+  body:not(.kamal-print-mode):has(#printable-lost-found-slip) * {
+    visibility: hidden !important;
+  }
+
   #printable-invoice-area,
   #printable-voucher-area,
   #printable-keycard-area,
@@ -207,6 +218,7 @@
   #kamal-print-root > * {
     position: static !important;
     display: block !important;
+    visibility: visible !important;
     width: 100% !important;
     max-width: 100% !important;
     margin: 0 auto !important;
@@ -216,7 +228,34 @@
     box-shadow: none !important;
     border: none !important;
     overflow: visible !important;
-    page-break-after: avoid !important;
+  }
+
+  #kamal-print-root table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    break-inside: auto !important;
+    page-break-inside: auto !important;
+  }
+
+  #kamal-print-root thead {
+    display: table-header-group !important;
+  }
+
+  #kamal-print-root tr,
+  #kamal-print-root .kamal-print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  body:not(.kamal-print-mode) #printable-invoice-area,
+  body:not(.kamal-print-mode) #printable-voucher-area,
+  body:not(.kamal-print-mode) #printable-keycard-area,
+  body:not(.kamal-print-mode) #printable-digital-keycard,
+  body:not(.kamal-print-mode) #printable-lost-found-slip {
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
   }
 
   #printable-invoice-area *,
@@ -229,7 +268,7 @@
   }
 
   @page {
-    margin: 1cm;
+    margin: 10mm;
     size: auto;
   }
 }

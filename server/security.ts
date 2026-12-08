@@ -4,7 +4,12 @@ import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { StaffRole } from '../src/types/hotel';
-import { getPermissionsForRole, isValidStaffRole } from './rbac.ts';
+import {
+  getPermissionsForRole,
+  isValidStaffRole,
+  sanitizePermissionsList,
+  userHasAnyPermission,
+} from './rbac.ts';
 import {
   checkAndIncrementRateLimit,
   deleteStaffAccountDb,
@@ -104,6 +109,7 @@ export interface SessionTokenPayload {
   email: string;
   name: string;
   role: StaffRole;
+  permissions?: string[];
   department: string;
   authSource: 'supabase' | 'server_jwt';
   supabaseAccessToken?: string;
@@ -182,6 +188,7 @@ export function signSessionToken(
     email: user.email,
     name: user.name,
     role: user.role,
+    permissions: sanitizePermissionsList(user.permissions, user.role),
     department: user.department,
     authSource: user.authSource,
     supabaseAccessToken: options?.supabaseAccessToken,
@@ -307,11 +314,12 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${SESSION_TTL_SECONDS}`,
   ];
   if (isHttps) {
     parts.push('Secure');
+    parts.push('Partitioned');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
@@ -322,11 +330,12 @@ export function clearSessionCookie(req: Request, res: Response): void {
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=0',
   ];
   if (isHttps) {
     parts.push('Secure');
+    parts.push('Partitioned');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
@@ -560,7 +569,7 @@ function toSafeStaffUser(
     email: record.email,
     phone: record.phone,
     role: record.role,
-    permissions: getPermissionsForRole(record.role),
+    permissions: sanitizePermissionsList(record.permissions, record.role),
     status: record.status,
     department: record.department,
     lastActive: record.lastActive,
@@ -630,7 +639,7 @@ export async function resolveStaffUserFromSupabase(
           email: String(data.email || cleanEmail),
           phone: String(data.phone || ''),
           role: data.role,
-          permissions: getPermissionsForRole(data.role),
+          permissions: sanitizePermissionsList(data.permissions, data.role),
           status: (data.status as 'active' | 'on-leave' | 'inactive') || 'active',
           department: String(data.department || 'Hotel Operations'),
           lastActive: String(data.last_active || new Date().toISOString()),
@@ -701,18 +710,14 @@ export async function authenticateStaffCredentials(
     }
 
     if (!targetEmail) {
-      // Allow known local username->email mapping lookup for Supabase Auth transition
+      // Allow local SQLite staff store fallback when Supabase service role or record lookup is unavailable
       const localMatch = loadLocalStaffStore().find((s) => s.username.toLowerCase() === clean);
       if (localMatch) {
         targetEmail = localMatch.email.toLowerCase();
       }
     }
 
-    if (!targetEmail) {
-      return { ok: false, status: 401, message: 'Invalid credentials or unknown username.' };
-    }
-
-    if (anonClient) {
+    if (targetEmail && anonClient) {
       let sbData: { user: any; session: any } | null = null;
       let sbError: { message?: string } | null = null;
       let networkUnreachable = false;
@@ -734,24 +739,10 @@ export async function authenticateStaffCredentials(
         const msg = err instanceof Error ? err.message : String(err);
         if (/fetch failed|network|econnrefused|enotfound|etimedout/i.test(msg)) {
           networkUnreachable = true;
-        } else {
-          return {
-            ok: false,
-            status: 401,
-            message: msg || 'Authentication request failed.',
-          };
         }
       }
 
-      if (!networkUnreachable) {
-        if (sbError || !sbData?.user || !sbData?.session?.access_token) {
-          return {
-            ok: false,
-            status: 401,
-            message: sbError?.message || 'Invalid Supabase Auth credentials.',
-          };
-        }
-
+      if (!networkUnreachable && !sbError && sbData?.user && sbData?.session?.access_token) {
         const resolved = await resolveStaffUserFromSupabase(
           sbData.user.id,
           sbData.user.email || targetEmail,
@@ -772,11 +763,30 @@ export async function authenticateStaffCredentials(
           supabaseAccessToken: sbData.session.access_token,
         };
       }
+
+      // If Supabase rejected credentials (e.g. account was created in local SQLite without SUPABASE_SERVICE_ROLE_KEY),
+      // check local SQLite fallback when running without strict Supabase admin or with local dev auth enabled.
+      const allowLocalFallback =
+        !adminClient ||
+        process.env.NODE_ENV !== 'production' ||
+        process.env.ALLOW_LOCAL_DEV_AUTH === 'true';
+
+      if (!networkUnreachable && !allowLocalFallback) {
+        return {
+          ok: false,
+          status: 401,
+          message: sbError?.message || 'Invalid Supabase Auth credentials.',
+        };
+      }
     }
   }
 
-  // Path B: Server-side scrypt verification (when Supabase Auth is not yet configured in environment)
-  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_LOCAL_DEV_AUTH !== 'true') {
+  // Path B: Server-side scrypt verification (when Supabase Auth is not configured or local SQLite staff is active)
+  if (
+    process.env.NODE_ENV === 'production' &&
+    process.env.ALLOW_LOCAL_DEV_AUTH !== 'true' &&
+    (!hasSupabaseAuth || Boolean(getSupabaseAdminClient()))
+  ) {
     return {
       ok: false,
       status: 503,
@@ -830,9 +840,10 @@ export async function resolveAuthFromRequest(
   // 1. Check signed server session JWT
   const payload = verifySessionToken(candidateToken);
   if (payload) {
-    if (payload.authSource === 'supabase' && payload.supabaseAccessToken) {
-      const sbClient = getSupabaseAdminClient() || getSupabaseAnonServerClient();
-      if (sbClient) {
+    if (payload.authSource === 'supabase') {
+      const adminClient = getSupabaseAdminClient();
+      const sbClient = adminClient || getSupabaseAnonServerClient();
+      if (sbClient && payload.supabaseAccessToken) {
         const { data, error } = await sbClient.auth.getUser(payload.supabaseAccessToken);
         if (!error && data.user) {
           const resolved = await resolveStaffUserFromSupabase(
@@ -844,6 +855,18 @@ export async function resolveAuthFromRequest(
             return { user: resolved, payload };
           }
           return null;
+        }
+      }
+      // Supabase access tokens expire after 1 hour while the signed server session JWT lasts 8 hours.
+      // Validate active status from staff_users via adminClient (or signed JWT payload) instead of dropping at 1h.
+      if (adminClient && payload.email) {
+        const resolved = await resolveStaffUserFromSupabase(
+          payload.sub,
+          payload.email,
+          payload.role
+        );
+        if (resolved) {
+          return { user: resolved, payload };
         }
         return null;
       }
@@ -864,7 +887,7 @@ export async function resolveAuthFromRequest(
         email: payload.email,
         phone: '',
         role: payload.role,
-        permissions: getPermissionsForRole(payload.role),
+        permissions: sanitizePermissionsList(payload.permissions, payload.role),
         status: 'active',
         department: payload.department,
         lastActive: new Date().toISOString(),
@@ -1002,9 +1025,15 @@ export function requireAnyPermission(permissions: readonly string[]) {
   };
 }
 
-export function getSafeStaffRosterForViewer(viewerRole: StaffRole): Array<Partial<AuthenticatedStaffUser>> {
-  const safeAll = loadLocalStaffStore().map((s) => toSafeStaffUser(s, 'server_jwt'));
-  if (['super_admin', 'admin', 'hotel_manager'].includes(viewerRole)) {
+export async function getSafeStaffRosterForViewer(
+  viewer: StaffRole | { role: StaffRole; permissions?: readonly string[] }
+): Promise<Array<Partial<AuthenticatedStaffUser>>> {
+  const safeAll = await listStaffDirectory();
+  const viewerObj = typeof viewer === 'string' ? { role: viewer } : viewer;
+  if (
+    ['super_admin', 'admin', 'hotel_manager'].includes(viewerObj.role) ||
+    userHasAnyPermission(viewerObj, ['manage_staff', 'all_access', 'edit_cms', 'view_audit_logs', 'manage_bookings'])
+  ) {
     return safeAll;
   }
   return safeAll.map((s) => ({
@@ -1035,7 +1064,7 @@ export async function listStaffDirectory(): Promise<AuthenticatedStaffUser[]> {
           email: String(row.email),
           phone: String(row.phone || ''),
           role: row.role as StaffRole,
-          permissions: getPermissionsForRole(row.role as StaffRole),
+          permissions: sanitizePermissionsList(row.permissions, row.role as StaffRole),
           status: (row.status as 'active' | 'on-leave' | 'inactive') || 'active',
           department: String(row.department || ''),
           lastActive: String(row.last_active || ''),
@@ -1054,6 +1083,7 @@ export async function createStaffAccount(input: {
   password: string;
   role: StaffRole;
   department: string;
+  permissions?: string[];
 }): Promise<{ ok: true; user: AuthenticatedStaffUser } | { ok: false; status: number; error: string }> {
   const cleanUsername = input.username.trim().toLowerCase();
   const cleanEmail = input.email.trim().toLowerCase();
@@ -1068,13 +1098,15 @@ export async function createStaffAccount(input: {
     return { ok: false, status: 400, error: 'Invalid staff role specified.' };
   }
 
+  const effectivePermissions = sanitizePermissionsList(input.permissions, input.role);
+
   const adminClient = getSupabaseAdminClient();
   if (adminClient) {
     const { data: createdAuth, error: authErr } = await adminClient.auth.admin.createUser({
       email: cleanEmail,
       password: input.password,
       email_confirm: true,
-      app_metadata: { role: input.role },
+      app_metadata: { role: input.role, staff_role: input.role },
       user_metadata: { name: input.name.trim(), username: cleanUsername },
     });
     if (authErr || !createdAuth.user) {
@@ -1086,7 +1118,6 @@ export async function createStaffAccount(input: {
     }
 
     const newId = 'staff-' + Date.now();
-    const permissions = getPermissionsForRole(input.role);
     const { error: dbErr } = await adminClient.from('staff_users').insert({
       id: newId,
       auth_user_id: createdAuth.user.id,
@@ -1095,7 +1126,7 @@ export async function createStaffAccount(input: {
       email: cleanEmail,
       phone: input.phone.trim(),
       role: input.role,
-      permissions,
+      permissions: effectivePermissions,
       status: 'active',
       department: input.department.trim(),
     });
@@ -1112,7 +1143,7 @@ export async function createStaffAccount(input: {
         email: cleanEmail,
         phone: input.phone.trim(),
         role: input.role,
-        permissions,
+        permissions: effectivePermissions,
         status: 'active',
         department: input.department.trim(),
         lastActive: new Date().toISOString(),
@@ -1136,7 +1167,7 @@ export async function createStaffAccount(input: {
     passwordSalt: salt,
     passwordHash: hash,
     role: input.role,
-    permissions: getPermissionsForRole(input.role),
+    permissions: effectivePermissions,
     status: 'active',
     department: input.department.trim(),
     lastActive: 'Just created',
@@ -1150,7 +1181,10 @@ export async function updateStaffAccount(
   updates: {
     name?: string;
     username?: string;
+    email?: string;
+    phone?: string;
     role?: StaffRole;
+    permissions?: string[];
     status?: 'active' | 'on-leave' | 'inactive';
     department?: string;
     password?: string;
@@ -1175,12 +1209,17 @@ export async function updateStaffAccount(
     }
 
     const nextRole = updates.role || (existing.role as StaffRole);
-    const nextPermissions = getPermissionsForRole(nextRole);
+    const hasExplicitPerms = Array.isArray(updates.permissions);
+    const nextPermissions = hasExplicitPerms
+      ? sanitizePermissionsList(updates.permissions, nextRole)
+      : updates.role && updates.role !== existing.role
+      ? getPermissionsForRole(nextRole)
+      : sanitizePermissionsList(existing.permissions, nextRole);
 
     if (existing.auth_user_id && (updates.password || updates.role)) {
       await adminClient.auth.admin.updateUserById(String(existing.auth_user_id), {
         ...(updates.password ? { password: updates.password } : {}),
-        app_metadata: { role: nextRole },
+        app_metadata: { role: nextRole, staff_role: nextRole },
       });
     }
 
@@ -1189,7 +1228,10 @@ export async function updateStaffAccount(
       .update({
         ...(updates.name ? { name: updates.name.trim() } : {}),
         ...(updates.username ? { username: updates.username.trim().toLowerCase() } : {}),
-        ...(updates.role ? { role: updates.role, permissions: nextPermissions } : {}),
+        ...(updates.email ? { email: updates.email.trim().toLowerCase() } : {}),
+        ...(updates.phone !== undefined ? { phone: updates.phone.trim() } : {}),
+        ...(updates.role ? { role: updates.role } : {}),
+        ...(hasExplicitPerms || (updates.role && updates.role !== existing.role) ? { permissions: nextPermissions } : {}),
         ...(updates.status ? { status: updates.status } : {}),
         ...(updates.department ? { department: updates.department.trim() } : {}),
         updated_at: new Date().toISOString(),
@@ -1211,7 +1253,7 @@ export async function updateStaffAccount(
         email: String(updated.email),
         phone: String(updated.phone || ''),
         role: updated.role as StaffRole,
-        permissions: getPermissionsForRole(updated.role as StaffRole),
+        permissions: sanitizePermissionsList(updated.permissions, updated.role as StaffRole),
         status: updated.status,
         department: String(updated.department || ''),
         lastActive: String(updated.last_active || ''),
@@ -1228,15 +1270,24 @@ export async function updateStaffAccount(
 
   const current = store[idx];
   const nextRole = updates.role || current.role;
+  const hasExplicitPerms = Array.isArray(updates.permissions);
+  const nextPermissions = hasExplicitPerms
+    ? sanitizePermissionsList(updates.permissions, nextRole)
+    : updates.role && updates.role !== current.role
+    ? getPermissionsForRole(nextRole)
+    : sanitizePermissionsList(current.permissions, nextRole);
+
   const passFields = updates.password ? hashPasswordScrypt(updates.password) : null;
   const updated: StoredLocalStaffRecord = {
     ...current,
     ...(updates.name ? { name: updates.name.trim() } : {}),
     ...(updates.username ? { username: updates.username.trim().toLowerCase() } : {}),
+    ...(updates.email ? { email: updates.email.trim().toLowerCase() } : {}),
+    ...(updates.phone !== undefined ? { phone: updates.phone.trim() } : {}),
     ...(updates.status ? { status: updates.status } : {}),
     ...(updates.department ? { department: updates.department.trim() } : {}),
     role: nextRole,
-    permissions: getPermissionsForRole(nextRole),
+    permissions: nextPermissions,
     ...(passFields ? { passwordSalt: passFields.salt, passwordHash: passFields.hash } : {}),
   };
   saveStaffRecordToDb(updated);
@@ -1303,6 +1354,88 @@ function decryptSecret(ciphertext: string): string {
   } catch {
     return '';
   }
+}
+
+export function encryptSecretValue(plaintext: string): string {
+  return encryptSecret(plaintext);
+}
+
+export function decryptSecretValue(ciphertext: string): string {
+  return decryptSecret(ciphertext);
+}
+
+function isPrivateOrDisallowedHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal' ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1'
+  ) {
+    return true;
+  }
+
+  // Block IPv6 private / link-local / mapped loopback
+  if (host.includes(':')) {
+    const lower = host.toLowerCase();
+    if (
+      lower.startsWith('fe80:') ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.includes('127.0.0.1') ||
+      lower.includes('169.254.') ||
+      lower.includes('10.') ||
+      lower.includes('192.168.')
+    ) {
+      return true;
+    }
+  }
+
+  // Block decimal / octal / shorthand IPv4-like numeric hostnames & private CIDRs
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
+    return true;
+  }
+
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map((n) => Number(n));
+    if (octets.some((o) => Number.isNaN(o) || o < 0 || o > 255)) return true;
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+  }
+
+  return false;
+}
+
+export function assertSafeExternalHttpUrl(rawUrl: string): URL {
+  const trimmed = String(rawUrl || '').trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Invalid URL format.');
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Only HTTP/HTTPS external URLs are permitted.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Credentials embedded inside external URLs are not permitted.');
+  }
+  if (isPrivateOrDisallowedHost(parsed.hostname)) {
+    throw new Error('Loopback, private network, or metadata URLs are blocked.');
+  }
+  return parsed;
 }
 
 function getDefaultEnvSmtp(): ServerSmtpSettings {

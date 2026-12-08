@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { HorizontalTabSlider } from '../Common/HorizontalTabSlider';
 import { getSupabaseClient } from '../../services/supabase';
+import { apiFetch } from '../../utils/apiClient';
 
 interface ImagePreset {
   id: string;
@@ -133,10 +134,9 @@ export const MediaGalleryManager: React.FC = () => {
           reader.readAsDataURL(file);
         });
 
-        const uploadRes = await fetch('/api/media/upload-direct', {
+        const uploadRes = await apiFetch('/api/media/upload-direct', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
           body: JSON.stringify({
             fileName: file.name,
             contentType: file.type || 'image/jpeg',
@@ -188,10 +188,9 @@ export const MediaGalleryManager: React.FC = () => {
       }
 
       // 3. Fallback to presigned URL
-      const presignRes = await fetch('/api/media/presign-upload', {
+      const presignRes = await apiFetch('/api/media/presign-upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           fileName: file.name,
           contentType: file.type || 'image/jpeg',

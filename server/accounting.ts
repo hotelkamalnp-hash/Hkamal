@@ -279,7 +279,11 @@ export function createExpenseRecord(
 }
 
 export function removeExpenseRecord(id: string): boolean {
-  return deleteCollectionItem('expenses', id);
+  const deleted = deleteCollectionItem('expenses', id);
+  if (deleted) {
+    broadcastRealtimeEvent('accounting:updated', { deletedExpenseId: id }, 'staff');
+  }
+  return deleted;
 }
 
 export function executeNightAudit(params: {

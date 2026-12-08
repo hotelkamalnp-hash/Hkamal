@@ -24,7 +24,7 @@ export interface Room {
 }
 
 export type BookingStatus = 'confirmed' | 'checked-in' | 'checked-out' | 'cancelled' | 'no_show';
-export type PaymentStatus = 'paid' | 'pending' | 'refunded';
+export type PaymentStatus = 'paid' | 'pending' | 'refunded' | 'voided';
 export type PaymentMethod = 'card' | 'esewa' | 'khalti' | 'onsite';
 
 export interface BookingAddon {
@@ -68,6 +68,8 @@ export interface Booking {
   assignedFloor?: string;
   emailVerified?: boolean;
   verifiedAt?: string;
+  bookingSource?: string;
+  externalBookingId?: string;
 }
 
 export type StaffRole = 
@@ -209,6 +211,26 @@ export interface HeroCtaButton {
   enabled: boolean;
 }
 
+export type OtaPlatformId =
+  | 'booking_com'
+  | 'agoda'
+  | 'expedia'
+  | 'hotels_com'
+  | 'tripadvisor'
+  | 'airbnb'
+  | 'makemytrip'
+  | 'goibibo';
+
+export interface OtaPartnerListing {
+  id: OtaPlatformId;
+  name: string;
+  enabled: boolean;
+  listingUrl: string;
+  propertyId?: string;
+  icalImportUrl?: string;
+  badgeText?: string;
+}
+
 export interface HotelThemeConfig {
   palette: ThemePalette;
   fontFamily: 'garamond' | 'playfair' | 'jakarta';
@@ -312,6 +334,10 @@ export interface HotelThemeConfig {
   faqSectionTitle?: string;
   footerDescription?: string;
   footerCopyrightText?: string;
+  showOtaFooterBar?: boolean;
+  otaFooterHeadline?: string;
+  otaFooterSubtext?: string;
+  otaPartners?: OtaPartnerListing[];
 
   // Rooftop Dining specific
   rooftopDiningStatus: 'opening_soon' | 'open' | 'renovation';
@@ -458,6 +484,87 @@ export interface StockItem {
 
 // ----------------- BILLING & INVOICE TEMPLATES -----------------
 export type InvoiceTemplateId = 'heritage-gold' | 'executive-modern' | 'minimalist-clean' | 'regal-himalayan' | 'compact-pos-thermal';
+export type PrinterProfileId = 'a4' | 'a5' | 'letter' | 'thermal_80mm' | 'thermal_58mm' | 'custom';
+export type BillCopyLabel = 'ORIGINAL' | 'DUPLICATE' | 'CUSTOMER COPY' | 'MERCHANT COPY' | 'KITCHEN COPY';
+export type BillTypographyScale = 'compact' | 'standard' | 'large';
+export type BillRowDensity = 'compact' | 'comfortable' | 'spacious';
+export type BillBorderStyle = 'classic' | 'minimal' | 'dashed' | 'none';
+
+export interface BillHeaderConfig {
+  showLogo: boolean;
+  showAddress: boolean;
+  showPanVat: boolean;
+  showContactPhone: boolean;
+  showContactEmail: boolean;
+  showWatermarkBanner: boolean;
+  customBannerNote: string;
+  headerAlignment: 'left' | 'center';
+}
+
+export interface BillMetadataConfig {
+  showInvoiceNumber: boolean;
+  showIssuedAt: boolean;
+  showBookingCode: boolean;
+  showRoomNumber: boolean;
+  showStayDates: boolean;
+  showGuestContact: boolean;
+  showOperatorActor: boolean;
+  showPaymentStatusBadge: boolean;
+}
+
+export interface BillLineItemsConfig {
+  showCodeColumn: boolean;
+  showCategoryColumn: boolean;
+  showDateSubtext: boolean;
+  showQuantityColumn: boolean;
+  showRateColumn: boolean;
+  showLineDiscountColumn: boolean;
+  showLineTaxColumn: boolean;
+  rowDensity: BillRowDensity;
+}
+
+export interface BillSummaryConfig {
+  showSubtotal: boolean;
+  showDiscount: boolean;
+  showServiceCharge: boolean;
+  showTaxBreakdown: boolean;
+  showRoundingAdjustment: boolean;
+  showGrandTotal: boolean;
+  showAmountInWords: boolean;
+}
+
+export interface BillPaymentConfig {
+  showPaymentMethod: boolean;
+  showAmountPaid: boolean;
+  showBalanceDue: boolean;
+  showChangeReturned: boolean;
+  showReferenceId: boolean;
+}
+
+export interface BillFooterConfig {
+  showQrCode: boolean;
+  showBarcode: boolean;
+  showTermsAndConditions: boolean;
+  showRemarksNote: boolean;
+  showSignatoryStamp: boolean;
+  showCopyLabel: boolean;
+  defaultCopyLabel: BillCopyLabel;
+}
+
+export interface BillTypographyConfig {
+  fontScale: BillTypographyScale;
+  borderStyle: BillBorderStyle;
+  sectionSpacing: 'tight' | 'normal' | 'relaxed';
+}
+
+export interface BillPrinterDefaultsConfig {
+  defaultPrinter: PrinterProfileId;
+  customWidthMm: number;
+  customHeightMm: number;
+  marginMm: number;
+  scalePercent: number;
+  templatePrinterMap?: Partial<Record<InvoiceTemplateId, PrinterProfileId>>;
+}
 
 export interface BillSettings {
   template: InvoiceTemplateId;
@@ -482,15 +589,26 @@ export interface BillSettings {
   currencyFormat: 'NPR' | 'USD' | 'INR' | 'auto';
   watermarkText?: string;
   accentColor?: string; // Optional custom accent hex for template
+  headerConfig?: BillHeaderConfig;
+  metadataConfig?: BillMetadataConfig;
+  lineItemsConfig?: BillLineItemsConfig;
+  summaryConfig?: BillSummaryConfig;
+  paymentConfig?: BillPaymentConfig;
+  footerConfig?: BillFooterConfig;
+  typographyConfig?: BillTypographyConfig;
+  printerDefaults?: BillPrinterDefaultsConfig;
 }
 
 export interface BillItemLine {
   id: string;
+  itemCode?: string;
   description: string;
   category: 'room_stay' | 'restaurant_dining' | 'laundry' | 'airport_transfer' | 'spa_wellness' | 'minibar' | 'other';
   date: string;
   quantity: number;
   rateUSD: number;
+  lineDiscountUSD?: number;
+  lineTaxUSD?: number;
   amountUSD: number;
 }
 
@@ -515,11 +633,20 @@ export interface MasterInvoice {
   serviceChargeAmountUSD: number;
   taxPercent: number;
   taxAmountUSD: number;
+  roundingAdjustmentUSD?: number;
   grandTotalUSD: number;
   amountPaidUSD: number;
   balanceDueUSD: number;
+  changeReturnedUSD?: number;
+  paymentReferenceId?: string;
   paymentStatus: PaymentStatus;
   paymentMethod: PaymentMethod;
+  operatorName?: string;
+  operatorRole?: string;
+  discountApprovedBy?: string;
+  copyLabel?: BillCopyLabel;
+  voidReason?: string;
+  voidedAt?: string;
   notes?: string;
 }
 

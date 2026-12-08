@@ -27,7 +27,7 @@ import {
   runInSqliteTransaction,
   upsertCollectionItem,
 } from './db.ts';
-import { broadcastRealtimeEvent } from './realtime.ts';
+import { broadcastRealtimeEvent, broadcastStaffAndGuestEvent } from './realtime.ts';
 
 export const ADDON_CATALOG: Record<string, BookingAddon> = {
   breakfast: {
@@ -354,6 +354,7 @@ export interface CreateBookingPayload {
   paymentMethod: PaymentMethod;
   emailVerificationToken?: string;
   bookingSource?: string;
+  externalBookingId?: string;
 }
 
 export function createBookingTransactional(
@@ -489,6 +490,8 @@ export function createBookingTransactional(
       smsSent: false,
       emailSent: false,
       whatsappSent: false,
+      ...(payload.bookingSource ? { bookingSource: payload.bookingSource } : {}),
+      ...(payload.externalBookingId ? { externalBookingId: payload.externalBookingId } : {}),
     };
 
     db.prepare(`
@@ -649,7 +652,11 @@ export function createBookingTransactional(
       ipAddress: 'server',
     });
 
-    broadcastRealtimeEvent('booking:created', { booking, invoice, updatedUnit }, 'staff');
+    broadcastStaffAndGuestEvent(
+      'booking:created',
+      { booking, invoice, updatedUnit, guestSession },
+      { roomNumber: booking.assignedRoomNumber, bookingCode: booking.bookingCode }
+    );
     broadcastRealtimeEvent(
       'availability:changed',
       { roomType: booking.roomType, checkInDate: booking.checkInDate, checkOutDate: booking.checkOutDate },
@@ -749,7 +756,11 @@ export function transitionBookingStatus(
       ipAddress: 'server',
     });
 
-    broadcastRealtimeEvent('booking:updated', { booking: updated, updatedUnit }, 'staff');
+    broadcastStaffAndGuestEvent(
+      'booking:updated',
+      { booking: updated, updatedUnit },
+      { roomNumber: updated.assignedRoomNumber, bookingCode: updated.bookingCode }
+    );
     broadcastRealtimeEvent('availability:changed', { roomType: updated.roomType }, 'public');
 
     return { ok: true, booking: updated, updatedUnit };
@@ -831,7 +842,11 @@ export function assignBookingRoomNumber(
       ipAddress: 'server',
     });
 
-    broadcastRealtimeEvent('booking:updated', { booking: updatedBooking, updatedUnit }, 'staff');
+    broadcastStaffAndGuestEvent(
+      'booking:updated',
+      { booking: updatedBooking, updatedUnit },
+      { roomNumber: updatedBooking.assignedRoomNumber, bookingCode: updatedBooking.bookingCode }
+    );
     return { ok: true, booking: updatedBooking, updatedUnit };
   });
 }

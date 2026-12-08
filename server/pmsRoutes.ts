@@ -12,6 +12,7 @@ import {
   tryResolveRequestAuth,
   verifyEmailVerificationProof,
 } from './security.ts';
+import { userHasAnyPermission } from './rbac.ts';
 import {
   allocateNextInvoiceNumber,
   deleteCollectionItem,
@@ -70,7 +71,20 @@ import {
   restoreCompleteDatabaseSnapshot,
 } from './databaseAdmin.ts';
 import { getWorkerStatus, processDueNotificationJobsOnce } from './jobs.ts';
-import { broadcastRealtimeEvent, getActiveWebSocketCount } from './realtime.ts';
+import {
+  computeNext30DaysAriInventory,
+  generateRoomIcalFeed,
+  getRedactedOtaConfig,
+  handleIncomingOtaWebhook,
+  pushAvailabilityRatesInventory,
+  saveOtaChannelConfig,
+  syncInboundIcalFeeds,
+} from './otaChannelManager.ts';
+import {
+  broadcastRealtimeEvent,
+  broadcastStaffAndGuestEvent,
+  getActiveWebSocketCount,
+} from './realtime.ts';
 import { INITIAL_BILL_SETTINGS, INITIAL_FLOORS } from '../src/services/restaurantBillingData.ts';
 import { INITIAL_THEME } from '../src/data/seedCatalog.ts';
 import type {
@@ -122,10 +136,10 @@ const COLLECTION_PERMISSION_MAP: Partial<Record<PmsCollectionName, { read: strin
   floorSupplies: { read: ['manage_rooms_cleanliness', 'manage_rooms'], write: ['manage_rooms_cleanliness', 'manage_rooms'] },
   lostAndFound: { read: ['manage_rooms_cleanliness', 'manage_bookings', 'process_checkin'], write: ['manage_rooms_cleanliness', 'manage_bookings', 'process_checkin'] },
   shiftHandovers: { read: ['process_checkin', 'manage_bookings', 'view_finances'], write: ['process_checkin', 'manage_bookings'] },
-  nightAudits: { read: ['view_finances', 'manage_bookings'], write: ['view_finances'] },
-  staffShifts: { read: ['manage_staff', 'manage_bookings', 'view_availability', 'view_dining_orders', 'manage_rooms_cleanliness'], write: ['manage_staff', 'manage_bookings'] },
-  staffAvailability: { read: ['manage_staff', 'manage_bookings', 'view_availability'], write: ['manage_staff', 'manage_bookings', 'view_availability', 'manage_rooms_cleanliness', 'view_dining_orders'] },
-  surveys: { read: ['manage_bookings', 'edit_cms', 'process_checkin'], write: ['manage_bookings', 'edit_cms'] },
+  nightAudits: { read: ['view_finances', 'manage_bookings', 'run_night_audit'], write: ['view_finances', 'run_night_audit'] },
+  staffShifts: { read: ['manage_staff', 'manage_bookings', 'view_availability', 'view_dining_orders', 'manage_rooms_cleanliness'], write: ['manage_staff', 'manage_bookings', 'manage_restaurant_pos', 'process_checkin', 'manage_rooms_cleanliness'] },
+  staffAvailability: { read: ['manage_staff', 'manage_bookings', 'view_availability'], write: ['manage_staff', 'manage_bookings', 'view_availability', 'manage_rooms_cleanliness', 'view_dining_orders', 'manage_restaurant_pos'] },
+  surveys: { read: ['manage_bookings', 'edit_cms', 'process_checkin', 'manage_restaurant_pos'], write: ['manage_bookings', 'edit_cms', 'manage_restaurant_pos'] },
   digitalKeycards: { read: ['process_checkin', 'manage_bookings', 'assign_rooms'], write: ['process_checkin', 'manage_bookings', 'assign_rooms'] },
   doorUnlockLogs: { read: ['process_checkin', 'manage_bookings', 'view_audit_logs'], write: ['process_checkin'] },
   maintenanceTickets: { read: ['manage_rooms_cleanliness', 'manage_rooms', 'process_checkin'], write: ['manage_rooms_cleanliness', 'manage_rooms', 'process_checkin'] },
@@ -136,9 +150,14 @@ const COLLECTION_PERMISSION_MAP: Partial<Record<PmsCollectionName, { read: strin
   roomServiceRequests: { read: ['manage_rooms_cleanliness', 'room_service_dispatch', 'process_checkin'], write: ['manage_rooms_cleanliness', 'room_service_dispatch', 'process_checkin'] },
   vipProfiles: { read: ['manage_bookings', 'process_checkin', 'view_guest_preferences'], write: ['manage_bookings', 'process_checkin'] },
   guestSessions: { read: ['process_checkin', 'manage_bookings', 'assign_rooms'], write: ['process_checkin', 'manage_bookings', 'assign_rooms'] },
-  guestChatMessages: { read: ['process_checkin', 'manage_bookings', 'room_service_dispatch', 'manage_rooms_cleanliness'], write: ['process_checkin', 'manage_bookings', 'room_service_dispatch'] },
-  operationalAlerts: { read: ['view_availability', 'view_dining_orders', 'manage_rooms_cleanliness', 'process_checkin', 'manage_bookings'], write: ['process_checkin', 'manage_bookings', 'manage_rooms_cleanliness', 'view_dining_orders'] },
-  invoices: { read: ['print_bills', 'view_finances', 'manage_bookings'], write: ['print_bills', 'view_finances', 'manage_bookings'] },
+  guestChatMessages: { read: ['process_checkin', 'manage_bookings', 'room_service_dispatch', 'manage_rooms_cleanliness'], write: ['process_checkin', 'manage_bookings', 'room_service_dispatch', 'manage_rooms_cleanliness'] },
+  operationalAlerts: { read: ['view_availability', 'view_dining_orders', 'manage_rooms_cleanliness', 'process_checkin', 'manage_bookings', 'manage_restaurant_pos'], write: ['process_checkin', 'manage_bookings', 'manage_rooms_cleanliness', 'view_dining_orders', 'manage_restaurant_pos', 'room_service_dispatch'] },
+  auditLogs: { read: ['view_audit_logs', 'all_access'], write: ['all_access', 'edit_cms', 'manage_bookings', 'process_checkin', 'manage_restaurant_pos', 'manage_rooms_cleanliness', 'view_dining_orders', 'view_availability'] },
+  notifications: { read: ['all_access', 'edit_cms', 'manage_bookings', 'process_checkin', 'manage_restaurant_pos', 'manage_rooms_cleanliness', 'view_dining_orders', 'view_availability'], write: ['all_access', 'edit_cms', 'manage_bookings', 'process_checkin', 'manage_restaurant_pos', 'manage_rooms_cleanliness', 'view_dining_orders', 'view_availability'] },
+  invoices: { read: ['print_bills', 'view_finances', 'manage_bookings', 'view_dining_revenue'], write: ['print_bills', 'view_finances', 'manage_bookings', 'room_service_dispatch', 'manage_restaurant_pos'] },
+  expenses: { read: ['view_finances', 'view_dining_revenue'], write: ['view_finances', 'view_dining_revenue'] },
+  paymentTransactions: { read: ['view_finances', 'print_bills', 'view_dining_revenue'], write: ['view_finances'] },
+  irdCbmsLogs: { read: ['view_finances', 'view_dining_revenue'], write: ['view_finances'] },
 };
 
 export function registerPmsRoutes(app: Express): void {
@@ -186,15 +205,33 @@ export function registerPmsRoutes(app: Express): void {
     const units = listCollection<RoomOperationalUnit>('roomUnits');
 
     if (staffUser) {
-      const canViewBookings =
-        staffUser.role === 'super_admin' ||
-        ['admin', 'hotel_manager', 'receptionist', 'restaurant_owner', 'chef', 'waiter', 'housekeeping'].includes(
-          staffUser.role
-        );
+      const canViewBookings = userHasAnyPermission(staffUser, [
+        'manage_bookings',
+        'process_checkin',
+        'view_availability',
+        'view_dining_orders',
+        'manage_restaurant_pos',
+        'manage_rooms_cleanliness',
+        'room_service_dispatch',
+        'view_finances',
+        'edit_cms',
+      ]);
+      const canViewInvoices = userHasAnyPermission(staffUser, [
+        'print_bills',
+        'view_finances',
+        'manage_bookings',
+        'view_dining_revenue',
+      ]);
+      const canViewFinances = userHasAnyPermission(staffUser, ['view_finances', 'view_dining_revenue']);
+      const canViewNightAudit = userHasAnyPermission(staffUser, ['view_finances', 'run_night_audit']);
+      const canFrontDesk = userHasAnyPermission(staffUser, ['process_checkin', 'manage_bookings', 'assign_rooms']);
+      const canViewAudit = userHasAnyPermission(staffUser, ['view_audit_logs', 'all_access']);
+
       return res.json({
         ok: true,
         scope: 'staff',
         role: staffUser.role,
+        permissions: staffUser.permissions,
         themeConfig,
         billSettings,
         floors,
@@ -206,53 +243,37 @@ export function registerPmsRoutes(app: Express): void {
         menuItems,
         roomUnits: units,
         bookings: canViewBookings ? listCollection('bookings') : [],
-        staff: getSafeStaffRosterForViewer(staffUser.role),
-        invoices: ['super_admin', 'admin', 'hotel_manager', 'receptionist'].includes(staffUser.role)
-          ? listCollection('invoices')
-          : [],
-        expenses: ['super_admin', 'admin', 'hotel_manager', 'restaurant_owner'].includes(staffUser.role)
-          ? listCollection('expenses')
-          : [],
+        staff: await getSafeStaffRosterForViewer(staffUser),
+        invoices: canViewInvoices ? listCollection('invoices') : [],
+        expenses: canViewFinances ? listCollection('expenses') : [],
         tables: listCollection('tables'),
         restaurantOrders: listCollection('restaurantOrders'),
         stockItems: listCollection('stockItems'),
         floorSupplies: listCollection('floorSupplies'),
         lostAndFound: listCollection('lostAndFound'),
         shiftHandovers: listCollection('shiftHandovers'),
-        nightAudits: ['super_admin', 'admin', 'hotel_manager'].includes(staffUser.role)
-          ? listCollection('nightAudits')
-          : [],
+        nightAudits: canViewNightAudit ? listCollection('nightAudits') : [],
         staffShifts: listCollection('staffShifts'),
         staffAvailability: listCollection('staffAvailability'),
         surveys: listCollection('surveys'),
-        digitalKeycards: ['super_admin', 'admin', 'hotel_manager', 'receptionist'].includes(staffUser.role)
-          ? listCollection('digitalKeycards')
-          : [],
-        doorUnlockLogs: ['super_admin', 'admin', 'hotel_manager', 'receptionist'].includes(staffUser.role)
-          ? listCollection('doorUnlockLogs')
-          : [],
+        digitalKeycards: canFrontDesk ? listCollection('digitalKeycards') : [],
+        doorUnlockLogs: canFrontDesk ? listCollection('doorUnlockLogs') : [],
         maintenanceTickets: listCollection('maintenanceTickets'),
-        rewardsMembers: ['super_admin', 'admin', 'hotel_manager', 'receptionist'].includes(staffUser.role)
+        rewardsMembers: userHasAnyPermission(staffUser, ['process_checkin', 'manage_bookings', 'view_finances'])
           ? listCollection('rewardsMembers')
           : [],
-        wakeUpCalls: ['super_admin', 'admin', 'hotel_manager', 'receptionist'].includes(staffUser.role)
-          ? listCollection('wakeUpCalls')
-          : [],
+        wakeUpCalls: canFrontDesk ? listCollection('wakeUpCalls') : [],
         deepCleaningSchedules: listCollection('deepCleaningSchedules'),
         expressTurnovers: listCollection('expressTurnovers'),
         roomServiceRequests: listCollection('roomServiceRequests'),
         vipProfiles: listCollection('vipProfiles'),
-        guestSessions: ['super_admin', 'admin', 'hotel_manager', 'receptionist'].includes(staffUser.role)
-          ? listCollection('guestSessions')
-          : [],
+        guestSessions: canFrontDesk ? listCollection('guestSessions') : [],
         guestChatMessages: listCollection('guestChatMessages'),
         operationalAlerts: listCollection('operationalAlerts'),
-        notifications: ['super_admin', 'admin', 'hotel_manager', 'receptionist'].includes(staffUser.role)
+        notifications: userHasAnyPermission(staffUser, ['process_checkin', 'manage_bookings', 'edit_cms', 'view_finances', 'manage_staff'])
           ? listCollection('notifications')
           : [],
-        auditLogs: ['super_admin', 'admin', 'hotel_manager'].includes(staffUser.role)
-          ? listCollection('auditLogs')
-          : [],
+        auditLogs: canViewAudit ? listCollection('auditLogs') : [],
         mediaAssets: listCollection('mediaAssets'),
       });
     }
@@ -525,7 +546,7 @@ export function registerPmsRoutes(app: Express): void {
   app.post(
     '/api/payments/refund',
     requireStaffAuth,
-    requirePermission('view_finances'),
+    requireAnyPermission(['void_invoices', 'view_finances']),
     (req: AuthenticatedRequest, res) => {
       const result = processPaymentRefund({
         transactionId: String(req.body?.transactionId || ''),
@@ -541,25 +562,25 @@ export function registerPmsRoutes(app: Express): void {
   app.get(
     '/api/payments/reconcile',
     requireStaffAuth,
-    requireAnyPermission(['view_finances', 'print_bills']),
+    requireAnyPermission(['view_finances', 'print_bills', 'view_dining_revenue']),
     (_req, res) => {
       res.json({ ok: true, report: buildPaymentReconciliationReport() });
     }
   );
 
   // 6. Accounting, Expenses, Night Audit & Nepal IRD CBMS
-  app.get('/api/accounting/summary', requireStaffAuth, requirePermission('view_finances'), (req, res) => {
+  app.get('/api/accounting/summary', requireStaffAuth, requireAnyPermission(['view_finances', 'view_dining_revenue']), (req, res) => {
     const range = (String(req.query.range || 'all') as AccountingRange) || 'all';
     const startDate = req.query.startDate ? String(req.query.startDate) : undefined;
     const endDate = req.query.endDate ? String(req.query.endDate) : undefined;
     res.json({ ok: true, report: buildRealFinancialReport({ range, startDate, endDate }) });
   });
 
-  app.get('/api/accounting/expenses', requireStaffAuth, requirePermission('view_finances'), (_req, res) => {
+  app.get('/api/accounting/expenses', requireStaffAuth, requireAnyPermission(['view_finances', 'view_dining_revenue']), (_req, res) => {
     res.json({ ok: true, expenses: listCollection('expenses') });
   });
 
-  app.post('/api/accounting/expenses', requireStaffAuth, requirePermission('view_finances'), (req: AuthenticatedRequest, res) => {
+  app.post('/api/accounting/expenses', requireStaffAuth, requireAnyPermission(['view_finances', 'view_dining_revenue']), (req: AuthenticatedRequest, res) => {
     const result = createExpenseRecord({
       category: String(req.body?.category || 'general'),
       description: String(req.body?.description || ''),
@@ -574,13 +595,13 @@ export function registerPmsRoutes(app: Express): void {
     return res.status(201).json(result);
   });
 
-  app.delete('/api/accounting/expenses/:id', requireStaffAuth, requirePermission('view_finances'), (req, res) => {
+  app.delete('/api/accounting/expenses/:id', requireStaffAuth, requireAnyPermission(['view_finances', 'view_dining_revenue']), (req, res) => {
     const removed = removeExpenseRecord(req.params.id);
     if (!removed) return res.status(404).json({ ok: false, error: 'Expense not found.' });
     return res.json({ ok: true });
   });
 
-  app.post('/api/accounting/night-audit', requireStaffAuth, requireAnyPermission(['view_finances', 'manage_bookings']), (req: AuthenticatedRequest, res) => {
+  app.post('/api/accounting/night-audit', requireStaffAuth, requireAnyPermission(['run_night_audit', 'view_finances', 'manage_bookings']), (req: AuthenticatedRequest, res) => {
     const record = executeNightAudit({
       auditDate: req.body?.auditDate,
       auditorName: req.authUser!.name,
@@ -608,7 +629,7 @@ export function registerPmsRoutes(app: Express): void {
     return res.json(result);
   });
 
-  app.get('/api/accounting/ird-cbms/logs', requireStaffAuth, requirePermission('view_finances'), (_req, res) => {
+  app.get('/api/accounting/ird-cbms/logs', requireStaffAuth, requireAnyPermission(['view_finances', 'view_dining_revenue']), (_req, res) => {
     res.json({ ok: true, logs: listCollection('irdCbmsLogs') });
   });
 
@@ -692,13 +713,18 @@ export function registerPmsRoutes(app: Express): void {
     return res.json({ ok: true, themeConfig: updated });
   });
 
-  app.put('/api/pms/settings/bill', requireStaffAuth, requireAnyPermission(['edit_cms', 'view_finances', 'print_bills']), (req: AuthenticatedRequest, res) => {
-    const current = getKvSetting<BillSettings>('billSettings', INITIAL_BILL_SETTINGS);
-    const updated = { ...current, ...(req.body || {}) };
-    setKvSetting('billSettings', updated);
-    broadcastRealtimeEvent('billSettings:updated', updated, 'staff');
-    return res.json({ ok: true, billSettings: updated });
-  });
+  app.put(
+    '/api/pms/settings/bill',
+    requireStaffAuth,
+    requireAnyPermission(['edit_cms', 'view_finances', 'modify_rates', 'manage_billing_templates']),
+    (req: AuthenticatedRequest, res) => {
+      const current = getKvSetting<BillSettings>('billSettings', INITIAL_BILL_SETTINGS);
+      const updated = { ...current, ...(req.body || {}) };
+      setKvSetting('billSettings', updated);
+      broadcastRealtimeEvent('billSettings:updated', updated, 'staff');
+      return res.json({ ok: true, billSettings: updated });
+    }
+  );
 
   app.put('/api/pms/settings/floors', requireStaffAuth, requirePermission('manage_rooms'), (req, res) => {
     const floors = Array.isArray(req.body?.floors) ? req.body.floors : INITIAL_FLOORS;
@@ -710,15 +736,38 @@ export function registerPmsRoutes(app: Express): void {
   // 9. Invoice Allocation & Mutations
   app.post('/api/pms/invoices', requireStaffAuth, requireAnyPermission(['print_bills', 'view_finances', 'manage_bookings']), (req: AuthenticatedRequest, res) => {
     const body = req.body || {};
+    const requestedDiscountPct = Number(body.discountPercent || 0);
+    if (
+      requestedDiscountPct > 0 &&
+      !userHasAnyPermission(req.authUser, ['approve_discounts', 'all_access'])
+    ) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Applying discounts (> 0%) requires approve_discounts permission.',
+      });
+    }
+    const effectiveDiscountPct = Math.max(0, Math.min(100, requestedDiscountPct));
+
     const invoiceNumber = body.invoiceNumber || allocateNextInvoiceNumber('2082/83');
     const invoice: MasterInvoice = {
       ...body,
       id: body.id || `inv-${crypto.randomUUID().slice(0, 8)}`,
       invoiceNumber,
+      discountPercent: effectiveDiscountPct,
+      operatorName: body.operatorName || req.authUser!.name,
+      operatorRole: body.operatorRole || req.authUser!.role,
+      discountApprovedBy:
+        effectiveDiscountPct > 0
+          ? body.discountApprovedBy || req.authUser!.name
+          : body.discountApprovedBy,
       issuedAt: body.issuedAt || new Date().toISOString().slice(0, 16).replace('T', ' '),
     };
     upsertCollectionItem('invoices', invoice.id, invoice);
-    broadcastRealtimeEvent('invoice:updated', { invoice }, 'staff');
+    broadcastStaffAndGuestEvent(
+      'invoice:updated',
+      { invoice },
+      { roomNumber: invoice.roomNumber, bookingCode: invoice.bookingCode }
+    );
     return res.status(201).json({ ok: true, invoice });
   });
 
@@ -727,9 +776,7 @@ export function registerPmsRoutes(app: Express): void {
     const name = req.params.name as PmsCollectionName;
     const rule = COLLECTION_PERMISSION_MAP[name];
     if (!rule) return res.status(404).json({ ok: false, error: 'Unknown collection.' });
-    const hasAccess =
-      req.authUser!.role === 'super_admin' ||
-      rule.read.some((p) => req.authUser!.permissions.includes(p));
+    const hasAccess = userHasAnyPermission(req.authUser, rule.read);
     if (!hasAccess) {
       return res.status(403).json({ ok: false, error: `Insufficient permission for ${name}.` });
     }
@@ -740,17 +787,63 @@ export function registerPmsRoutes(app: Express): void {
     const name = req.params.name as PmsCollectionName;
     const rule = COLLECTION_PERMISSION_MAP[name];
     if (!rule) return res.status(404).json({ ok: false, error: 'Unknown collection.' });
-    const hasAccess =
-      req.authUser!.role === 'super_admin' ||
-      rule.write.some((p) => req.authUser!.permissions.includes(p));
+    const hasAccess = userHasAnyPermission(req.authUser, rule.write);
     if (!hasAccess) {
       return res.status(403).json({ ok: false, error: `Insufficient write permission for ${name}.` });
     }
     const id = decodeURIComponent(req.params.id);
     const existing = getCollectionItem<Record<string, any>>(name, id) || {};
-    const merged = { ...existing, ...(req.body || {}), id: existing.id || id };
+    const body = req.body || {};
+
+    if (name === 'invoices') {
+      const wantsVoidOrRefund =
+        (body.paymentStatus === 'refunded' && existing.paymentStatus !== 'refunded') ||
+        (body.paymentStatus === 'voided' && existing.paymentStatus !== 'voided') ||
+        (Boolean(body.voidedAt) && !existing.voidedAt);
+      if (wantsVoidOrRefund && !userHasAnyPermission(req.authUser, ['void_invoices', 'view_finances', 'all_access'])) {
+        return res.status(403).json({ ok: false, error: 'Voiding or refunding invoices requires void_invoices or view_finances permission.' });
+      }
+      const nextDisc = Number(body.discountPercent ?? existing.discountPercent ?? 0);
+      const prevDisc = Number(existing.discountPercent ?? 0);
+      if (
+        nextDisc > 0 &&
+        nextDisc !== prevDisc &&
+        !userHasAnyPermission(req.authUser, ['approve_discounts', 'all_access'])
+      ) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Modifying folio discount requires approve_discounts permission.',
+        });
+      }
+    }
+
+    const merged = { ...existing, ...body, id: existing.id || id };
     upsertCollectionItem(name, id, merged);
-    broadcastRealtimeEvent(`collection:${name}:updated`, { id, item: merged }, name === 'rooms' ? 'public' : 'staff');
+
+    const guestFacingCollections: readonly string[] = [
+      'invoices',
+      'restaurantOrders',
+      'guestChatMessages',
+      'roomServiceRequests',
+      'wakeUpCalls',
+      'digitalKeycards',
+      'bookings',
+      'guestSessions',
+    ];
+    if (name === 'rooms' || name === 'menuItems' || name === 'coupons') {
+      broadcastRealtimeEvent(`collection:${name}:updated`, { id, item: merged }, 'public');
+    } else if (guestFacingCollections.includes(name)) {
+      broadcastStaffAndGuestEvent(
+        `collection:${name}:updated`,
+        { id, item: merged },
+        {
+          roomNumber: merged.roomNumber || merged.assignedRoomNumber || merged.tableOrRoomNo,
+          bookingCode: merged.bookingCode,
+        }
+      );
+    } else {
+      broadcastRealtimeEvent(`collection:${name}:updated`, { id, item: merged }, 'staff');
+    }
     return res.json({ ok: true, item: merged });
   });
 
@@ -758,16 +851,22 @@ export function registerPmsRoutes(app: Express): void {
     const name = req.params.name as PmsCollectionName;
     const rule = COLLECTION_PERMISSION_MAP[name];
     if (!rule) return res.status(404).json({ ok: false, error: 'Unknown collection.' });
-    const hasAccess =
-      req.authUser!.role === 'super_admin' ||
-      rule.write.some((p) => req.authUser!.permissions.includes(p));
+    const hasAccess = userHasAnyPermission(req.authUser, rule.write);
     if (!hasAccess) {
       return res.status(403).json({ ok: false, error: `Insufficient delete permission for ${name}.` });
     }
     const id = decodeURIComponent(req.params.id);
+    const existing = getCollectionItem<Record<string, any>>(name, id);
     const deleted = deleteCollectionItem(name, id);
     if (!deleted) return res.status(404).json({ ok: false, error: 'Record not found.' });
-    broadcastRealtimeEvent(`collection:${name}:deleted`, { id }, 'staff');
+    if (existing && (existing.roomNumber || existing.bookingCode)) {
+      broadcastStaffAndGuestEvent(`collection:${name}:deleted`, { id }, {
+        roomNumber: existing.roomNumber || existing.assignedRoomNumber,
+        bookingCode: existing.bookingCode,
+      });
+    } else {
+      broadcastRealtimeEvent(`collection:${name}:deleted`, { id }, 'staff');
+    }
     return res.json({ ok: true });
   });
 
@@ -898,10 +997,17 @@ export function registerPmsRoutes(app: Express): void {
         paymentStatus: balanceDue <= 0.01 ? 'paid' : 'pending',
       };
       upsertCollectionItem('invoices', updatedInvoice.id, updatedInvoice);
-      broadcastRealtimeEvent('invoice:updated', { invoice: updatedInvoice }, 'staff');
+      broadcastStaffAndGuestEvent(
+        'invoice:updated',
+        { invoice: updatedInvoice },
+        { roomNumber: session.roomNumber, bookingCode: session.bookingCode }
+      );
     }
 
-    broadcastRealtimeEvent('order:created', order, 'staff');
+    broadcastStaffAndGuestEvent('order:created', order, {
+      roomNumber: session.roomNumber,
+      bookingCode: session.bookingCode,
+    });
     return res.status(201).json({ ok: true, order, invoice: updatedInvoice });
   });
 
@@ -920,7 +1026,10 @@ export function registerPmsRoutes(app: Express): void {
       isRead: false,
     };
     upsertCollectionItem('guestChatMessages', msg.id, msg);
-    broadcastRealtimeEvent('chat:message', msg, 'staff');
+    broadcastStaffAndGuestEvent('chat:message', msg, {
+      roomNumber: session.roomNumber,
+      bookingCode: session.bookingCode,
+    });
     return res.status(201).json({ ok: true, message: msg });
   });
 
@@ -940,7 +1049,7 @@ export function registerPmsRoutes(app: Express): void {
     return res.status(result.ok ? 200 : 503).json(result);
   });
 
-  app.get('/api/admin/database/storage-health', requireStaffAuth, requireAnyPermission(['all_access', 'view_finances']), async (_req, res) => {
+  app.get('/api/admin/database/storage-health', requireStaffAuth, requireAnyPermission(['all_access', 'view_finances', 'edit_cms']), async (_req, res) => {
     const health = await getDatabaseStorageHealth();
     res.json({ ok: true, health });
   });
@@ -1013,5 +1122,87 @@ export function registerPmsRoutes(app: Express): void {
       ipAddress: req.ip || 'server',
     });
     return res.json({ ok: true, ...result });
+  });
+
+  // 16. OTA Booking Channels, Two-Way RFC 5545 iCal Sync, 30-Day ARI & Signed Webhooks
+  app.get('/api/ota/ical/:roomId', (req, res) => {
+    const feed = generateRoomIcalFeed(String(req.params.roomId || ''));
+    if (!feed.ok) {
+      return res.status(404).json({ ok: false, error: feed.error });
+    }
+    res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+    res.setHeader('Content-Disposition', `inline; filename="kamal-hotel-${feed.room.id}.ics"`);
+    res.setHeader('Cache-Control', 'no-cache, max-age=0');
+    return res.send(feed.ics);
+  });
+
+  app.get(
+    '/api/ota/config',
+    requireStaffAuth,
+    requireAnyPermission(['edit_cms', 'manage_rooms', 'all_access']),
+    (req, res) => {
+      const origin = `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+      return res.json({ ok: true, config: getRedactedOtaConfig(origin) });
+    }
+  );
+
+  app.put(
+    '/api/ota/config',
+    requireStaffAuth,
+    requireAnyPermission(['edit_cms', 'all_access']),
+    (req: AuthenticatedRequest, res) => {
+      const result = saveOtaChannelConfig(req.body || {}, req.authUser!.name);
+      if (!result.ok) {
+        return res.status(400).json({ ok: false, error: result.error });
+      }
+      const origin = `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+      return res.json({ ok: true, config: getRedactedOtaConfig(origin) });
+    }
+  );
+
+  app.get(
+    '/api/ota/ari-preview',
+    requireStaffAuth,
+    requireAnyPermission(['edit_cms', 'manage_rooms', 'view_availability', 'all_access']),
+    (_req, res) => {
+      return res.json({ ok: true, inventory: computeNext30DaysAriInventory() });
+    }
+  );
+
+  app.post(
+    '/api/ota/ical/sync',
+    requireStaffAuth,
+    requireAnyPermission(['edit_cms', 'manage_rooms', 'manage_bookings', 'all_access']),
+    async (req: AuthenticatedRequest, res) => {
+      const summary = await syncInboundIcalFeeds(req.authUser!.name);
+      return res.status(summary.errorCount > 0 && summary.importedCount === 0 ? 502 : 200).json(summary);
+    }
+  );
+
+  app.post(
+    '/api/ota/push-ari',
+    requireStaffAuth,
+    requireAnyPermission(['edit_cms', 'manage_rooms', 'modify_rates', 'all_access']),
+    async (req: AuthenticatedRequest, res) => {
+      const result = await pushAvailabilityRatesInventory(req.authUser!.name);
+      return res.status(result.status).json(result);
+    }
+  );
+
+  app.post('/api/ota/webhook/:channelId', (req, res) => {
+    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody ?? JSON.stringify(req.body || {});
+    const signatureHeader =
+      (req.headers['x-ota-signature'] as string | undefined) ||
+      (req.headers['x-hub-signature-256'] as string | undefined);
+    const secretHeader = req.headers['x-webhook-secret'] as string | undefined;
+
+    const result = handleIncomingOtaWebhook({
+      channelId: String(req.params.channelId || ''),
+      rawBody,
+      payload: (req.body || {}) as Record<string, any>,
+      signatureHeader,
+      secretHeader,
+    });
+    return res.status(result.status).json(result);
   });
 }

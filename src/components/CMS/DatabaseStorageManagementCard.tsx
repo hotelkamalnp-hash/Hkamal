@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useHotel } from '../../context/HotelContext';
+import { apiFetch } from '../../utils/apiClient';
 import {
   Database,
   Cloud,
@@ -50,9 +51,7 @@ export const DatabaseStorageManagementCard: React.FC = () => {
   const fetchHealth = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/database/storage-health', {
-        credentials: 'include',
-      });
+      const res = await apiFetch('/api/admin/database/storage-health');
       const data = await res.json().catch(() => ({}));
       if (data.ok && data.health) {
         setHealth(data.health);
@@ -71,7 +70,7 @@ export const DatabaseStorageManagementCard: React.FC = () => {
   const handlePingKeepAlive = async () => {
     setPinging(true);
     try {
-      const res = await fetch('/api/health/supabase-ping');
+      const res = await apiFetch('/api/health/supabase-ping');
       const data = await res.json().catch(() => ({}));
       setPingStatus({
         ok: Boolean(data.ok),
@@ -97,10 +96,9 @@ export const DatabaseStorageManagementCard: React.FC = () => {
     }
     setPruning(true);
     try {
-      const res = await fetch('/api/admin/database/prune', {
+      const res = await apiFetch('/api/admin/database/prune', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({
           maxDoorLogsAgeDays: 60,
           maxAuditLogsAgeDays: 90,
@@ -125,9 +123,27 @@ export const DatabaseStorageManagementCard: React.FC = () => {
     }
   };
 
-  const handleDownloadBackup = () => {
-    window.location.href = '/api/admin/database/backup';
-    showToast('Export Initiated', 'Downloading complete hotel database snapshot JSON.', 'success');
+  const handleDownloadBackup = async () => {
+    try {
+      const res = await apiFetch('/api/admin/database/backup');
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast('Backup Failed', err?.error || 'Could not export database backup.', 'error');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `hotel-kamal-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Export Initiated', 'Downloading complete hotel database snapshot JSON.', 'success');
+    } catch (err: any) {
+      showToast('Backup Error', err?.message || 'Could not reach backup endpoint.', 'error');
+    }
   };
 
   const handleRestoreBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -143,10 +159,9 @@ export const DatabaseStorageManagementCard: React.FC = () => {
       const text = await file.text();
       const backupJson = JSON.parse(text);
 
-      const res = await fetch('/api/admin/database/restore', {
+      const res = await apiFetch('/api/admin/database/restore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
         body: JSON.stringify({ backup: backupJson }),
       });
       const data = await res.json().catch(() => ({}));
@@ -172,10 +187,9 @@ export const DatabaseStorageManagementCard: React.FC = () => {
 
     setResettingFresh(true);
     try {
-      const res = await fetch('/api/admin/database/reset-fresh-production', {
+      const res = await apiFetch('/api/admin/database/reset-fresh-production', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
       });
       const data = await res.json().catch(() => ({}));
       if (data.ok) {
@@ -199,7 +213,7 @@ export const DatabaseStorageManagementCard: React.FC = () => {
   };
 
   const handleDownloadSupabaseSql = () => {
-    window.open('/supabase_schema.sql', '_blank');
+    window.open('./supabase_schema.sql', '_blank');
   };
 
   return (
@@ -432,7 +446,7 @@ export const DatabaseStorageManagementCard: React.FC = () => {
           </p>
           <div className="flex items-center gap-2">
             <a
-              href="/supabase_schema.sql"
+              href="./supabase_schema.sql"
               download="supabase_schema.sql"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 text-xs font-semibold text-stone-800 dark:text-stone-200 hover:bg-stone-100 cursor-pointer transition"
             >

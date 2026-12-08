@@ -38,8 +38,17 @@ export const RestaurantBillingManager: React.FC = () => {
     updateOrderStatus,
     placeRestaurantOrder,
     activeRole,
+    activeUser,
     staff
   } = useHotel();
+
+  const canManageMenu =
+    activeRole === 'super_admin' ||
+    activeRole === 'restaurant_owner' ||
+    activeRole === 'admin' ||
+    activeRole === 'hotel_manager' ||
+    activeRole === 'chef' ||
+    Boolean(activeUser?.permissions?.includes('all_access') || activeUser?.permissions?.includes('manage_menu_specials'));
 
   const themeClasses = getThemeClasses(themeConfig.palette);
 
@@ -200,7 +209,7 @@ export const RestaurantBillingManager: React.FC = () => {
           </button>
         </div>
 
-        {activeSubTab === 'menu_catalog' && (
+        {activeSubTab === 'menu_catalog' && canManageMenu && (
           <button
             onClick={() => {
               setEditingDish(null);
@@ -272,7 +281,7 @@ export const RestaurantBillingManager: React.FC = () => {
                   <div className="pt-2 border-t border-stone-100 dark:border-stone-800 flex items-center justify-between gap-2">
                     {ord.status === 'placed' && (
                       <button
-                        onClick={() => updateOrderStatus(ord.id, 'preparing', 'Head Chef Ramesh')}
+                        onClick={() => updateOrderStatus(ord.id, 'preparing', activeUser?.name || 'Kitchen Staff')}
                         className="w-full py-1.5 px-2 rounded bg-sky-600 hover:bg-sky-700 text-white font-semibold text-[11px] text-center"
                       >
                         Accept & Start Preparing
@@ -281,7 +290,7 @@ export const RestaurantBillingManager: React.FC = () => {
 
                     {ord.status === 'preparing' && (
                       <button
-                        onClick={() => updateOrderStatus(ord.id, 'ready_for_delivery', 'Prakash (Waiter Lead)')}
+                        onClick={() => updateOrderStatus(ord.id, 'ready_for_delivery', activeUser?.name || 'Restaurant Service')}
                         className="w-full py-1.5 px-2 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-[11px] text-center"
                       >
                         Mark Ready for Waiter Dispatch
@@ -534,23 +543,27 @@ export const RestaurantBillingManager: React.FC = () => {
                       </div>
                     </td>
                     <td className="py-2.5 px-4 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          onClick={() => {
-                            setEditingDish(dish);
-                            setIsAddDishOpen(true);
-                          }}
-                          className="p-1 text-stone-400 hover:text-amber-600"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => deleteMenuItem(dish.id)}
-                          className="p-1 text-stone-400 hover:text-rose-600"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      {canManageMenu ? (
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            onClick={() => {
+                              setEditingDish(dish);
+                              setIsAddDishOpen(true);
+                            }}
+                            className="p-1 text-stone-400 hover:text-amber-600"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={() => deleteMenuItem(dish.id)}
+                            className="p-1 text-stone-400 hover:text-rose-600"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-[10px] font-mono text-stone-400">Read Only</span>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -645,7 +658,7 @@ export const RestaurantBillingManager: React.FC = () => {
               <div className="flex justify-end gap-2 pt-3 border-t">
                 <button
                   type="button"
-                  onClick={() => setIsAddDishOpen(false)}
+                  onClick={() => { setIsAddDishOpen(false); setEditingDish(null); }}
                   className="px-3.5 py-1.5 rounded border"
                 >
                   Cancel

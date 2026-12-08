@@ -74,22 +74,25 @@ Click **Save** in cPanel.
 
 ## 6. STEP 4: CONFIGURE DIRECT GITHUB-TO-CPANEL DEPLOYMENT
 
-The repository includes `.github/workflows/deploy-cpanel.yml` for automated CI/CD.
+The repository includes `.github/workflows/deploy-cpanel.yml` for automated CI/CD (via cPanel HTTPS API Token on port `2083`, with automatic FTPS fallback) as well as `.cpanel.yml` for native cPanel Git Version Control.
 
 1. Open your GitHub repository in your browser.
 2. Go to **Settings** > **Secrets and variables** > **Actions**.
-3. Click **New repository secret** and add the following 3 secrets:
+3. Click **New repository secret** and add these secrets:
 
 | Secret Name | Description / Example |
 | :--- | :--- |
-| `CPANEL_FTP_SERVER` | Your cPanel server hostname or IP (e.g. `ftp.yourdomain.com`) |
-| `CPANEL_FTP_USERNAME` | Your cPanel FTP username (e.g. `deployer@yourdomain.com` or cPanel user) |
-| `CPANEL_FTP_PASSWORD` | The FTP password |
-| `CPANEL_TARGET_DIR` | (Optional) Destination folder, e.g. `kamal-pms/` or `public_html/` |
+| `CPANEL_HOST` | Your cPanel server hostname or IP (e.g. `cpanel.yourdomain.com` or `yourdomain.com`) |
+| `CPANEL_USERNAME` | Your cPanel account username |
+| `CPANEL_PASSWORD` | Your cPanel password (used for FTPS fallback & panel auth) |
+| `CPANEL_API_TOKEN` | Your cPanel API Token (enables fast HTTPS upload & extract over port `2083`) |
+| `CPANEL_DEPLOY_FOLDER` | Destination folder inside cPanel home (e.g. `public_html` or `kamal-pms`) |
+| `VITE_SUPABASE_URL` | Your Supabase Project URL (bundled into the React build) |
+| `VITE_SUPABASE_ANON_KEY` | Your Supabase anon public key (bundled into the React build) |
 
 4. **Trigger Deployment:**
-   - Any commit pushed to the `main` branch automatically runs the workflow.
-   - It runs the security integrity tests, builds the Vite production bundle, packages the server, transfers files via secure FTPS, and touches `tmp/restart.txt` to reload the cPanel application.
+   - Any commit pushed to the `main` (or `master`) branch automatically runs the workflow.
+   - It runs the security integrity tests, builds the Vite production bundle with your Supabase keys, uploads & extracts the release bundle directly into your cPanel deployment folder, and touches `tmp/restart.txt` to reload the cPanel application.
    - You can also manually trigger it under **Actions** > **Deploy Hotel Kamal to cPanel** > **Run workflow**.
 
 ---

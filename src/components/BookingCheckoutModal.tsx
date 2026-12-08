@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useModalDismiss, ModalDismissButton } from './Common/ModalDismissHandler';
 import { printElement, downloadBookingVoucherPdf } from '../utils/printUtility';
+import { apiUrl } from '../utils/apiClient';
 
 const AVAILABLE_ADDONS: BookingAddon[] = [
   {
@@ -197,7 +198,7 @@ export const BookingCheckoutModal: React.FC = () => {
       setOtpMessage('');
       setConfirmationEmailStatus({ state: 'idle' });
 
-      fetch('/api/payments/status')
+      fetch(apiUrl('/api/payments/status'))
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
           if (d?.ok && d?.gateways) {
@@ -227,7 +228,7 @@ export const BookingCheckoutModal: React.FC = () => {
       checkOut,
       guests: String(adults + children),
     });
-    fetch(`/api/availability?${params.toString()}`)
+    fetch(apiUrl(`/api/availability?${params.toString()}`))
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (cancelled || !data?.ok || !Array.isArray(data.availability)) return;
@@ -344,7 +345,7 @@ export const BookingCheckoutModal: React.FC = () => {
     setOtpMessage('');
     setOtpPreviewCode('');
     try {
-      const res = await fetch('/api/bookings/send-verification-code', {
+      const res = await fetch(apiUrl('/api/bookings/send-verification-code'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -417,7 +418,7 @@ export const BookingCheckoutModal: React.FC = () => {
     setOtpVerifying(true);
     setOtpError('');
     try {
-      const res = await fetch('/api/bookings/verify-email-code', {
+      const res = await fetch(apiUrl('/api/bookings/verify-email-code'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -533,7 +534,7 @@ export const BookingCheckoutModal: React.FC = () => {
 
     try {
       if (paymentMethod === 'onsite') {
-        const res = await fetch('/api/bookings', {
+        const res = await fetch(apiUrl('/api/bookings'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -606,7 +607,7 @@ export const BookingCheckoutModal: React.FC = () => {
       }
 
       if (paymentMethod === 'esewa') {
-        const res = await fetch('/api/payments/esewa/initiate', {
+        const res = await fetch(apiUrl('/api/payments/esewa/initiate'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -641,7 +642,7 @@ export const BookingCheckoutModal: React.FC = () => {
       }
 
       if (paymentMethod === 'khalti') {
-        const res = await fetch('/api/payments/khalti/initiate', {
+        const res = await fetch(apiUrl('/api/payments/khalti/initiate'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -665,7 +666,7 @@ export const BookingCheckoutModal: React.FC = () => {
       }
 
       if (paymentMethod === 'card') {
-        const res = await fetch('/api/payments/card/initiate', {
+        const res = await fetch(apiUrl('/api/payments/card/initiate'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -701,7 +702,7 @@ export const BookingCheckoutModal: React.FC = () => {
     recipientEmail: string
   ) => {
     setConfirmationEmailStatus({ state: 'sending' });
-    fetch('/api/bookings/send-confirmation-email', {
+    fetch(apiUrl('/api/bookings/send-confirmation-email'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',

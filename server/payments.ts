@@ -15,7 +15,7 @@ import {
   type PaymentTransactionRecord,
 } from './db.ts';
 import { calculateAuthoritativeQuote, createBookingTransactional } from './bookingEngine.ts';
-import { broadcastRealtimeEvent } from './realtime.ts';
+import { broadcastStaffAndGuestEvent } from './realtime.ts';
 
 export function containsRawCardData(body: Record<string, unknown> | undefined | null): boolean {
   if (!body || typeof body !== 'object') return false;
@@ -731,10 +731,13 @@ export function finalizeSuccessfulPaymentTransaction(
       ipAddress: 'server',
     });
 
-    broadcastRealtimeEvent(
+    broadcastStaffAndGuestEvent(
       'payment:completed',
       { transaction: updatedTxn, booking: updatedBooking, invoice: updatedInvoice },
-      'staff'
+      {
+        roomNumber: updatedInvoice?.roomNumber || updatedBooking?.assignedRoomNumber,
+        bookingCode: updatedInvoice?.bookingCode || updatedBooking?.bookingCode || txn.bookingCode,
+      }
     );
 
     return { transaction: updatedTxn, booking: updatedBooking, invoice: updatedInvoice };
@@ -827,7 +830,11 @@ export function recordOnsiteOrManualPayment(params: {
       ipAddress: 'server',
     });
 
-    broadcastRealtimeEvent('invoice:updated', { invoice: updatedInvoice, transaction: txn }, 'staff');
+    broadcastStaffAndGuestEvent(
+      'invoice:updated',
+      { invoice: updatedInvoice, transaction: txn },
+      { roomNumber: updatedInvoice.roomNumber, bookingCode: updatedInvoice.bookingCode }
+    );
     return { ok: true, duplicate: false, transaction: txn, invoice: updatedInvoice };
   });
 }
@@ -916,7 +923,11 @@ export function processPaymentRefund(params: {
       ipAddress: 'server',
     });
 
-    broadcastRealtimeEvent('payment:refunded', { refundTransaction: refundTxn, invoice: updatedInv }, 'staff');
+    broadcastStaffAndGuestEvent(
+      'payment:refunded',
+      { refundTransaction: refundTxn, invoice: updatedInv },
+      { roomNumber: updatedInv?.roomNumber, bookingCode: updatedInv?.bookingCode || orig.bookingCode }
+    );
     return { ok: true, refundTransaction: refundTxn, invoice: updatedInv };
   });
 }

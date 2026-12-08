@@ -1,0 +1,15 @@
+---
+# cPanel Git Version Control Deployment Script (.cpanel.yml)
+# Used when pulling directly from GitHub inside cPanel -> Git Version Control -> Deploy HEAD Commit
+deployment:
+  tasks:
+    - export DEPLOYPATH=/home/$USER/public_html/
+    - /bin/mkdir -p $DEPLOYPATH/tmp
+    - /bin/touch $DEPLOYPATH/tmp/restart.txt
+    - /bin/cp -R dist/* $DEPLOYPATH/
+    - /bin/cp -R dist $DEPLOYPATH/
+    - /bin/cp -R server $DEPLOYPATH/
+    - /bin/cp -R src $DEPLOYPATH/
+    - /bin/cp -f package.json package-lock.json tsconfig.json vite.config.ts server.ts $DEPLOYPATH/
+    - test -f .htaccess && /bin/cp -f .htaccess $DEPLOYPATH/ || true
+    - test -f supabase_schema.sql && /bin/cp -f supabase_schema.sql $DEPLOYPATH/ || true

@@ -7,6 +7,7 @@ import type {
   HotelCoupon,
   HotelThemeConfig,
   OperationalAlert,
+  OtaPartnerListing,
   Room,
   StaffUser,
 } from '../types/hotel';
@@ -44,6 +45,17 @@ export const DEFAULT_HERO_CTA_BUTTONS: NonNullable<HotelThemeConfig['heroCtaButt
     variant: 'glass_light',
     enabled: true,
   },
+];
+
+export const DEFAULT_OTA_PARTNERS: OtaPartnerListing[] = [
+  { id: 'booking_com', name: 'Booking.com', enabled: true, listingUrl: '', badgeText: 'Instant Confirm' },
+  { id: 'agoda', name: 'Agoda', enabled: true, listingUrl: '', badgeText: 'Verified Partner' },
+  { id: 'expedia', name: 'Expedia', enabled: true, listingUrl: '', badgeText: 'Global Network' },
+  { id: 'hotels_com', name: 'Hotels.com', enabled: true, listingUrl: '', badgeText: 'Rewards Partner' },
+  { id: 'airbnb', name: 'Airbnb', enabled: true, listingUrl: '', badgeText: 'Boutique Stays' },
+  { id: 'tripadvisor', name: 'Tripadvisor', enabled: true, listingUrl: '', badgeText: 'Traveler Rated' },
+  { id: 'makemytrip', name: 'MakeMyTrip', enabled: true, listingUrl: '', badgeText: 'India & Nepal' },
+  { id: 'goibibo', name: 'Goibibo', enabled: true, listingUrl: '', badgeText: 'Direct Sync' },
 ];
 
 export const INITIAL_ROOMS: Room[] = [
@@ -403,6 +415,11 @@ export const INITIAL_THEME: HotelThemeConfig = {
   faqSectionTitle: 'Frequently Asked Questions',
   footerDescription:
     'Boutique accommodation in Kamalpokhari, Kathmandu with fiber Wi-Fi, Nepali comfort, and ground-floor dining.',
+  showOtaFooterBar: true,
+  otaFooterHeadline: 'Connected Across Global Booking Channels',
+  otaFooterSubtext:
+    'Kamal Hotel is synced across leading international booking platforms — book direct here for our guaranteed lowest rate.',
+  otaPartners: DEFAULT_OTA_PARTNERS,
 };
 
 export const INITIAL_STAFF: StaffUser[] = [

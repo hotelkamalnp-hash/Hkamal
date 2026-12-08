@@ -1,13 +1,146 @@
 import { jsPDF } from 'jspdf';
 import {
+  BillCopyLabel,
   BillSettings,
   CurrencyCode,
   DigitalKeycard,
   GuestRoomSession,
   LostAndFoundItem,
   MasterInvoice,
+  PrinterProfileId,
 } from '../types/hotel';
 import { convertPrice, formatCurrency } from './theme';
+
+export interface PrinterPrintOptions {
+  printerProfile?: PrinterProfileId;
+  customWidthMm?: number;
+  customHeightMm?: number;
+  marginMm?: number;
+  scalePercent?: number;
+  copyLabel?: BillCopyLabel;
+}
+
+export interface PrinterPaperSpec {
+  id: PrinterProfileId;
+  label: string;
+  widthMm: number;
+  heightMm: number | null;
+  isThermal: boolean;
+  cssPageSize: string;
+  defaultMarginMm: number;
+}
+
+export function getPrinterPaperSpec(options?: PrinterPrintOptions): PrinterPaperSpec {
+  const profile = options?.printerProfile || 'a4';
+  switch (profile) {
+    case 'thermal_58mm':
+      return {
+        id: 'thermal_58mm',
+        label: '58mm Thermal Receipt',
+        widthMm: 58,
+        heightMm: null,
+        isThermal: true,
+        cssPageSize: '58mm auto',
+        defaultMarginMm: 2,
+      };
+    case 'thermal_80mm':
+      return {
+        id: 'thermal_80mm',
+        label: '80mm Thermal POS',
+        widthMm: 80,
+        heightMm: null,
+        isThermal: true,
+        cssPageSize: '80mm auto',
+        defaultMarginMm: 3,
+      };
+    case 'a5':
+      return {
+        id: 'a5',
+        label: 'A5 Sheet (148×210mm)',
+        widthMm: 148,
+        heightMm: 210,
+        isThermal: false,
+        cssPageSize: 'A5 portrait',
+        defaultMarginMm: 8,
+      };
+    case 'letter':
+      return {
+        id: 'letter',
+        label: 'US Letter (8.5×11 in)',
+        widthMm: 215.9,
+        heightMm: 279.4,
+        isThermal: false,
+        cssPageSize: 'letter portrait',
+        defaultMarginMm: 10,
+      };
+    case 'custom': {
+      const w = Math.min(420, Math.max(48, Number(options?.customWidthMm || 210)));
+      const h = options?.customHeightMm ? Math.min(600, Math.max(60, Number(options.customHeightMm))) : null;
+      return {
+        id: 'custom',
+        label: `Custom (${w}mm${h ? `×${h}mm` : ' continuous'})`,
+        widthMm: w,
+        heightMm: h,
+        isThermal: w <= 90,
+        cssPageSize: h ? `${w}mm ${h}mm` : `${w}mm auto`,
+        defaultMarginMm: w <= 90 ? 3 : 8,
+      };
+    }
+    case 'a4':
+    default:
+      return {
+        id: 'a4',
+        label: 'A4 Standard (210×297mm)',
+        widthMm: 210,
+        heightMm: 297,
+        isThermal: false,
+        cssPageSize: 'A4 portrait',
+        defaultMarginMm: 10,
+      };
+  }
+}
+
+export function numberToCurrencyWords(amount: number, currency: CurrencyCode): string {
+  const ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten',
+    'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
+  const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+
+  const underThousand = (n: number): string => {
+    if (n === 0) return '';
+    if (n < 20) return ones[n];
+    if (n < 100) return `${tens[Math.floor(n / 10)]}${n % 10 ? ` ${ones[n % 10]}` : ''}`;
+    return `${ones[Math.floor(n / 100)]} Hundred${n % 100 ? ` ${underThousand(n % 100)}` : ''}`;
+  };
+
+  const toWords = (n: number): string => {
+    if (n <= 0) return 'Zero';
+    const scales = ['', 'Thousand', 'Million', 'Billion'];
+    let idx = 0;
+    const parts: string[] = [];
+    let rem = Math.floor(n);
+    while (rem > 0 && idx < scales.length) {
+      const chunk = rem % 1000;
+      if (chunk > 0) {
+        parts.unshift(`${underThousand(chunk)}${scales[idx] ? ` ${scales[idx]}` : ''}`.trim());
+      }
+      rem = Math.floor(rem / 1000);
+      idx += 1;
+    }
+    return parts.join(' ');
+  };
+
+  const rounded = Math.round(Math.max(0, amount) * 100);
+  const whole = Math.floor(rounded / 100);
+  const fraction = rounded % 100;
+  const currencyName = currency === 'NPR' ? 'Nepalese Rupees' : currency === 'INR' ? 'Indian Rupees' : 'US Dollars';
+  const subUnit = currency === 'USD' ? 'Cents' : 'Paisa';
+
+  const wholeWords = toWords(whole);
+  if (fraction > 0) {
+    return `${currencyName} ${wholeWords} and ${toWords(fraction)} ${subUnit} Only`;
+  }
+  return `${currencyName} ${wholeWords} Only`;
+}
 
 /**
  * Robust Cross-Browser & Iframe-Resilient Print & Real PDF Engine
@@ -57,7 +190,12 @@ function buildIsolatedPrintNode(targetEl: HTMLElement): HTMLElement {
   return clone;
 }
 
-export function printElement(elementId: string, documentTitle: string = 'Document'): boolean {
+export function printElement(
+  elementId: string,
+  documentTitle: string = 'Document',
+  options?: PrinterPrintOptions
+): boolean {
+  const DYNAMIC_STYLE_ID = 'kamal-dynamic-page-style';
   try {
     const targetEl = document.getElementById(elementId);
     if (!targetEl) {
@@ -68,9 +206,39 @@ export function printElement(elementId: string, documentTitle: string = 'Documen
 
     const existingRoot = document.getElementById('kamal-print-root');
     if (existingRoot) existingRoot.remove();
+    const existingStyle = document.getElementById(DYNAMIC_STYLE_ID);
+    if (existingStyle) existingStyle.remove();
+
+    const spec = getPrinterPaperSpec(options);
+    const marginMm = Math.max(0, Math.min(30, Number(options?.marginMm ?? spec.defaultMarginMm)));
+    const scalePercent = Math.max(50, Math.min(130, Number(options?.scalePercent ?? 100)));
+    const scaleRatio = scalePercent / 100;
+
+    const dynamicStyle = document.createElement('style');
+    dynamicStyle.id = DYNAMIC_STYLE_ID;
+    dynamicStyle.textContent = `
+      @page {
+        size: ${spec.cssPageSize};
+        margin: ${marginMm}mm;
+      }
+      @media print {
+        body.kamal-print-mode #kamal-print-root {
+          width: 100% !important;
+          max-width: ${spec.isThermal ? `${Math.max(40, spec.widthMm - marginMm * 2)}mm` : `${spec.widthMm}mm`} !important;
+          margin: 0 auto !important;
+          padding: 0 !important;
+          ${scalePercent !== 100 ? `zoom: ${scaleRatio};` : ''}
+        }
+        body.kamal-print-mode #kamal-print-root * {
+          ${spec.isThermal ? 'font-size: 92% !important; line-height: 1.25 !important;' : ''}
+        }
+      }
+    `;
+    document.head.appendChild(dynamicStyle);
 
     const printRoot = document.createElement('div');
     printRoot.id = 'kamal-print-root';
+    printRoot.setAttribute('data-printer-profile', spec.id);
     const clonedContent = buildIsolatedPrintNode(targetEl);
     printRoot.appendChild(clonedContent);
     document.body.appendChild(printRoot);
@@ -87,10 +255,12 @@ export function printElement(elementId: string, documentTitle: string = 'Documen
       document.title = previousTitle;
       const rootEl = document.getElementById('kamal-print-root');
       if (rootEl) rootEl.remove();
+      const styleEl = document.getElementById(DYNAMIC_STYLE_ID);
+      if (styleEl) styleEl.remove();
     };
 
     window.addEventListener('afterprint', cleanup, { once: true });
-    window.setTimeout(cleanup, 3000);
+    window.setTimeout(cleanup, 120000);
 
     window.focus();
     window.print();
@@ -99,6 +269,8 @@ export function printElement(elementId: string, documentTitle: string = 'Documen
     document.body.classList.remove('kamal-print-mode');
     const rootEl = document.getElementById('kamal-print-root');
     if (rootEl) rootEl.remove();
+    const styleEl = document.getElementById(DYNAMIC_STYLE_ID);
+    if (styleEl) styleEl.remove();
     console.warn('Isolated print failed:', err);
     return false;
   }
@@ -107,6 +279,18 @@ export function printElement(elementId: string, documentTitle: string = 'Documen
 /* ==========================================================================
    REAL BINARY PDF GENERATORS (jsPDF — genuine .pdf downloads)
    ========================================================================== */
+
+function pdfText(value: unknown): string {
+  return String(value ?? '')
+    .replace(/₹/g, 'INR ')
+    .replace(/रु\.?/g, 'Rs.')
+    .replace(/→/g, '->')
+    .replace(/[•·]/g, '-')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/[—–]/g, '-')
+    .replace(/[^\x20-\xFF\n\r]/g, '');
+}
 
 function safeFilename(name: string): string {
   const cleaned = name.replace(/\.html$/i, '').replace(/\.pdf$/i, '').replace(/[^a-zA-Z0-9._-]+/g, '_');
@@ -132,14 +316,14 @@ function drawPdfHeader(
   doc.setTextColor(28, 25, 23); // stone-900
   doc.setFont('times', 'bold');
   doc.setFontSize(22);
-  doc.text(hotelName.toUpperCase(), 16, 22);
+  doc.text(pdfText(hotelName.toUpperCase()), 16, 22);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.setTextColor(87, 83, 78); // stone-600
-  doc.text(addressLine, 16, 28);
+  doc.text(pdfText(addressLine), 16, 28);
   if (metaLine) {
-    doc.text(metaLine, 16, 33);
+    doc.text(pdfText(metaLine), 16, 33);
   }
 
   // Right document badge
@@ -150,17 +334,17 @@ function drawPdfHeader(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8);
   doc.setTextColor(146, 64, 14);
-  doc.text(subtitle.toUpperCase(), pageWidth - 47, 19, { align: 'center' });
+  doc.text(pdfText(subtitle.toUpperCase()), pageWidth - 47, 19, { align: 'center' });
 
   doc.setFont('courier', 'bold');
   doc.setFontSize(11);
   doc.setTextColor(28, 25, 23);
-  doc.text(rightBadge, pageWidth - 47, 26, { align: 'center' });
+  doc.text(pdfText(rightBadge), pageWidth - 47, 26, { align: 'center' });
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
   doc.setTextColor(120, 113, 108);
-  doc.text(title, pageWidth - 47, 31.5, { align: 'center' });
+  doc.text(pdfText(title), pageWidth - 47, 31.5, { align: 'center' });
 
   // Rule
   doc.setDrawColor(146, 64, 14);
@@ -291,9 +475,9 @@ export function downloadBookingVoucherPdf(data: VoucherPdfPayload): void {
     doc.setFont('helvetica', bold ? 'bold' : 'normal');
     doc.setFontSize(bold ? 10.5 : 9.5);
     doc.setTextColor(...(accentColor || [41, 37, 36]));
-    doc.text(label, 20, y);
+    doc.text(pdfText(label), 20, y);
     doc.setFont('courier', bold ? 'bold' : 'normal');
-    doc.text(value, pageWidth - 20, y, { align: 'right' });
+    doc.text(pdfText(value), pageWidth - 20, y, { align: 'right' });
     y += 6.5;
     doc.setDrawColor(231, 229, 228);
     doc.setLineWidth(0.2);
@@ -321,17 +505,17 @@ export function downloadBookingVoucherPdf(data: VoucherPdfPayload): void {
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
   doc.setTextColor(120, 53, 15);
-  doc.text(`TOTAL (${data.paymentStatus.toUpperCase()} · ${data.paymentMethod.toUpperCase()})`, 20, y + 3.5);
+  doc.text(`TOTAL (${data.paymentStatus.toUpperCase()} - ${data.paymentMethod.toUpperCase()})`, 20, y + 3.5);
   doc.setFont('courier', 'bold');
   doc.setFontSize(12);
-  doc.text(data.totalAmountFormatted, pageWidth - 20, y + 3.5, { align: 'right' });
+  doc.text(pdfText(data.totalAmountFormatted), pageWidth - 20, y + 3.5, { align: 'right' });
 
   y += 18;
 
   if (data.specialRequests) {
     doc.setFillColor(250, 250, 249);
     doc.setDrawColor(214, 211, 209);
-    const noteLines = doc.splitTextToSize(`Special Requests / Notes: ${data.specialRequests}`, pageWidth - 40);
+    const noteLines = doc.splitTextToSize(pdfText(`Special Requests / Notes: ${data.specialRequests}`), pageWidth - 40);
     const boxH = Math.max(14, noteLines.length * 5 + 7);
     doc.roundedRect(16, y, pageWidth - 32, boxH, 1.5, 1.5, 'FD');
     doc.setFont('helvetica', 'normal');
@@ -350,16 +534,16 @@ export function downloadBookingVoucherPdf(data: VoucherPdfPayload): void {
   doc.setFontSize(8.5);
   doc.setTextColor(87, 83, 78);
   const policyLines = [
-    `• Standard Check-in is from ${data.checkInTime}; Check-out until ${data.checkOutTime}. Present a valid Passport or Government ID at Front Desk.`,
-    '• Complimentary high-speed Wi-Fi & 24/7 Front Desk concierge assistance included.',
-    '• Free cancellation up to 48 hours prior to scheduled arrival date.',
+    pdfText(`- Standard Check-in is from ${data.checkInTime}; Check-out until ${data.checkOutTime}. Present a valid Passport or Government ID at Front Desk.`),
+    '- Complimentary high-speed Wi-Fi & 24/7 Front Desk concierge assistance included.',
+    '- Free cancellation up to 48 hours prior to scheduled arrival date.',
   ];
   doc.text(policyLines, 16, y + 6);
 
   doc.setFont('helvetica', 'italic');
   doc.setFontSize(8.5);
   doc.setTextColor(120, 113, 108);
-  doc.text(`Issued by ${data.hotelName} · ${data.hotelAddress} · ${data.hotelPhone}`, pageWidth / 2, 282, {
+  doc.text(pdfText(`Issued by ${data.hotelName} - ${data.hotelAddress} - ${data.hotelPhone}`), pageWidth / 2, 282, {
     align: 'center',
   });
 
@@ -370,154 +554,437 @@ export function downloadInvoicePdf(
   invoice: MasterInvoice,
   billSettings: BillSettings,
   currency: CurrencyCode,
-  exchangeRates?: { USD: number; NPR: number; INR: number }
+  exchangeRates?: { USD: number; NPR: number; INR: number },
+  printOptions?: PrinterPrintOptions
 ): void {
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const resolvedProfile: PrinterProfileId =
+    printOptions?.printerProfile ||
+    billSettings.printerDefaults?.templatePrinterMap?.[billSettings.template] ||
+    billSettings.printerDefaults?.defaultPrinter ||
+    'a4';
+
+  const spec = getPrinterPaperSpec({
+    ...printOptions,
+    printerProfile: resolvedProfile,
+    customWidthMm: printOptions?.customWidthMm ?? billSettings.printerDefaults?.customWidthMm,
+    customHeightMm: printOptions?.customHeightMm ?? billSettings.printerDefaults?.customHeightMm,
+  });
+
+  const hdrCfg = billSettings.headerConfig;
+  const metaCfg = billSettings.metadataConfig;
+  const liCfg = billSettings.lineItemsConfig;
+  const sumCfg = billSettings.summaryConfig;
+  const payCfg = billSettings.paymentConfig;
+  const ftrCfg = billSettings.footerConfig;
+
+  const activeCopyLabel = printOptions?.copyLabel || invoice.copyLabel || ftrCfg?.defaultCopyLabel || 'ORIGINAL';
+  const fmt = (usd: number) => pdfText(formatCurrency(convertPrice(usd, currency, exchangeRates), currency));
+  const convertedGrandTotal = convertPrice(invoice.grandTotalUSD, currency, exchangeRates);
+
+  if (spec.isThermal) {
+    const estHeight = Math.max(165, 118 + invoice.items.length * 10);
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [spec.widthMm, estHeight] });
+    const pw = doc.internal.pageSize.getWidth();
+    const m = Math.max(2, Math.min(5, Number(printOptions?.marginMm ?? spec.defaultMarginMm)));
+    let y = 7;
+
+    if (ftrCfg?.showCopyLabel !== false) {
+      doc.setFont('courier', 'bold');
+      doc.setFontSize(6.5);
+      doc.text(pdfText(`[ ${activeCopyLabel} ]`), pw / 2, y, { align: 'center' });
+      y += 4;
+    }
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(spec.widthMm <= 60 ? 9 : 11);
+    doc.text(pdfText((billSettings.hotelLegalName || 'KAMAL HOTEL').toUpperCase()), pw / 2, y, { align: 'center' });
+    y += 4;
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    if (hdrCfg?.showAddress !== false && billSettings.addressLine) {
+      const addrLines = doc.splitTextToSize(pdfText(billSettings.addressLine), pw - m * 2);
+      doc.text(addrLines, pw / 2, y, { align: 'center' });
+      y += addrLines.length * 3;
+    }
+    if (hdrCfg?.showPanVat !== false && billSettings.panVatNumber) {
+      doc.text(pdfText(`PAN/VAT: ${billSettings.panVatNumber}`), pw / 2, y, { align: 'center' });
+      y += 3.2;
+    }
+    if (hdrCfg?.showContactPhone !== false && billSettings.contactSupportPhone) {
+      doc.text(pdfText(`Tel: ${billSettings.contactSupportPhone}`), pw / 2, y, { align: 'center' });
+      y += 3.2;
+    }
+    if (hdrCfg?.customBannerNote) {
+      doc.setFont('helvetica', 'bold');
+      doc.text(pdfText(hdrCfg.customBannerNote), pw / 2, y, { align: 'center' });
+      y += 3.5;
+    }
+
+    if (invoice.paymentStatus === 'voided') {
+      doc.setFont('courier', 'bold');
+      doc.setFontSize(8);
+      doc.setTextColor(185, 28, 28);
+      doc.text('*** VOIDED FOLIO ***', pw / 2, y, { align: 'center' });
+      doc.setTextColor(0, 0, 0);
+      y += 4;
+    }
+
+    doc.setLineDashPattern([1, 1], 0);
+    doc.line(m, y, pw - m, y);
+    y += 4;
+
+    doc.setFont('courier', 'normal');
+    doc.setFontSize(6.8);
+    if (metaCfg?.showInvoiceNumber !== false) {
+      doc.text(pdfText(`RCPT: ${invoice.invoiceNumber}`), m, y);
+      y += 3.3;
+    }
+    if (metaCfg?.showIssuedAt !== false) {
+      doc.text(pdfText(`DATE: ${invoice.issuedAt}`), m, y);
+      y += 3.3;
+    }
+    if (metaCfg?.showRoomNumber !== false) {
+      doc.text(pdfText(`GUEST: ${invoice.guestName} (${invoice.roomNumber})`), m, y);
+      y += 3.3;
+    }
+    if (metaCfg?.showOperatorActor !== false && invoice.operatorName) {
+      doc.text(pdfText(`CASHIER: ${invoice.operatorName} (${invoice.operatorRole || 'staff'})`), m, y);
+      y += 3.3;
+    }
+
+    doc.line(m, y, pw - m, y);
+    y += 4;
+
+    invoice.items.forEach((it) => {
+      const label = `${liCfg?.showCodeColumn && it.itemCode ? `[${it.itemCode}] ` : ''}${liCfg?.showQuantityColumn !== false ? `${it.quantity}x ` : ''}${it.description}`;
+      const lines = doc.splitTextToSize(pdfText(label), pw - m * 2 - 18);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.8);
+      doc.text(lines, m, y);
+      doc.setFont('courier', 'bold');
+      doc.text(fmt(it.amountUSD), pw - m, y, { align: 'right' });
+      y += Math.max(4, lines.length * 3.2);
+    });
+
+    doc.line(m, y, pw - m, y);
+    y += 4;
+
+    const thermalRow = (k: string, v: string, bold = false) => {
+      doc.setFont('courier', bold ? 'bold' : 'normal');
+      doc.setFontSize(bold ? 8 : 6.8);
+      doc.text(pdfText(k), m, y);
+      doc.text(pdfText(v), pw - m, y, { align: 'right' });
+      y += bold ? 4.5 : 3.4;
+    };
+
+    if (sumCfg?.showSubtotal !== false) thermalRow('SUBTOTAL', fmt(invoice.subtotalUSD));
+    if (sumCfg?.showDiscount !== false && invoice.discountAmountUSD > 0) {
+      thermalRow(`DISC (${invoice.discountPercent}%)`, `-${fmt(invoice.discountAmountUSD)}`);
+    }
+    if (sumCfg?.showServiceCharge !== false) {
+      thermalRow(`SVC (${invoice.serviceChargePercent}%)`, `+${fmt(invoice.serviceChargeAmountUSD)}`);
+    }
+    if (sumCfg?.showTaxBreakdown !== false) {
+      thermalRow(`VAT (${invoice.taxPercent}%)`, `+${fmt(invoice.taxAmountUSD)}`);
+    }
+    if (sumCfg?.showRoundingAdjustment && invoice.roundingAdjustmentUSD) {
+      thermalRow('ROUNDING', fmt(invoice.roundingAdjustmentUSD));
+    }
+    if (sumCfg?.showGrandTotal !== false) {
+      thermalRow(`TOTAL (${currency})`, fmt(invoice.grandTotalUSD), true);
+    }
+    if (payCfg?.showAmountPaid !== false) thermalRow('PAID', fmt(invoice.amountPaidUSD));
+    if (payCfg?.showBalanceDue !== false) thermalRow('BAL DUE', fmt(invoice.balanceDueUSD));
+    if (payCfg?.showChangeReturned && invoice.changeReturnedUSD) {
+      thermalRow('CHANGE', fmt(invoice.changeReturnedUSD));
+    }
+    if (payCfg?.showReferenceId && invoice.paymentReferenceId) {
+      thermalRow('TXN REF', invoice.paymentReferenceId);
+    }
+
+    doc.setLineDashPattern([], 0);
+    y += 2;
+    if (ftrCfg?.showBarcode !== false) {
+      const bx = m + 4;
+      const bw = pw - m * 2 - 8;
+      doc.setDrawColor(20, 20, 20);
+      for (let i = 0; i < 28; i++) {
+        const xPos = bx + (i / 28) * bw;
+        doc.setLineWidth(i % 3 === 0 ? 0.55 : 0.25);
+        doc.line(xPos, y, xPos, y + 6);
+      }
+      y += 8.5;
+    }
+
+    if (ftrCfg?.showRemarksNote !== false && billSettings.footerNote) {
+      doc.setFont('helvetica', 'italic');
+      doc.setFontSize(6.2);
+      const footLines = doc.splitTextToSize(pdfText(billSettings.footerNote), pw - m * 2);
+      doc.text(footLines, pw / 2, y, { align: 'center' });
+    }
+
+    doc.save(safeFilename(`Kamal_Hotel_Thermal_${invoice.invoiceNumber}`));
+    return;
+  }
+
+  const pageFormat: any =
+    spec.id === 'custom'
+      ? [spec.widthMm, spec.heightMm || 297]
+      : spec.id === 'a5'
+      ? 'a5'
+      : spec.id === 'letter'
+      ? 'letter'
+      : 'a4';
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: pageFormat });
   const pageWidth = doc.internal.pageSize.getWidth();
-  const fmt = (usd: number) => formatCurrency(convertPrice(usd, currency, exchangeRates), currency);
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = Math.max(8, Math.min(20, Number(printOptions?.marginMm ?? spec.defaultMarginMm)));
 
   let y = drawPdfHeader(
     doc,
-    `Issued: ${invoice.issuedAt}`,
-    'Tax Invoice / Folio',
-    invoice.invoiceNumber,
+    metaCfg?.showIssuedAt !== false ? `Issued: ${invoice.issuedAt}` : 'Official Record',
+    ftrCfg?.showCopyLabel !== false ? `Tax Invoice · ${activeCopyLabel}` : 'Tax Invoice / Folio',
+    metaCfg?.showInvoiceNumber !== false ? invoice.invoiceNumber : invoice.bookingCode,
     billSettings.hotelLegalName || 'Kamal Hotel Pvt. Ltd.',
-    billSettings.addressLine || 'Kamalpokhari Marg, Kathmandu 44600, Nepal',
-    `PAN/VAT Reg: ${billSettings.panVatNumber}  |  Tel: ${billSettings.contactSupportPhone}`
+    hdrCfg?.showAddress !== false ? billSettings.addressLine || 'Kamalpokhari Marg, Kathmandu 44600, Nepal' : '',
+    [
+      hdrCfg?.showPanVat !== false ? `PAN/VAT Reg: ${billSettings.panVatNumber}` : '',
+      hdrCfg?.showContactPhone !== false ? `Tel: ${billSettings.contactSupportPhone}` : '',
+      hdrCfg?.showContactEmail !== false && billSettings.contactEmail ? billSettings.contactEmail : '',
+    ]
+      .filter(Boolean)
+      .join('  |  ')
   );
+
+  if (invoice.paymentStatus === 'voided') {
+    doc.setFillColor(254, 226, 226);
+    doc.setDrawColor(239, 68, 68);
+    doc.roundedRect(margin, y - 4, pageWidth - margin * 2, 9, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.setTextColor(185, 28, 28);
+    doc.text(
+      pdfText(`VOIDED INVOICE${invoice.voidReason ? ` — Reason: ${invoice.voidReason}` : ''}`),
+      pageWidth / 2,
+      y + 1.8,
+      { align: 'center' }
+    );
+    y += 9;
+  }
 
   // Guest / Folio Info box
   doc.setFillColor(250, 250, 249);
   doc.setDrawColor(231, 229, 228);
-  doc.roundedRect(16, y, pageWidth - 32, 26, 2, 2, 'FD');
+  doc.roundedRect(margin, y, pageWidth - margin * 2, 26, 2, 2, 'FD');
+
+  const col2X = margin + (pageWidth - margin * 2) * 0.42;
+  const col3X = margin + (pageWidth - margin * 2) * 0.66;
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8);
+  doc.setFontSize(7.5);
   doc.setTextColor(120, 113, 108);
-  doc.text('BILLED TO GUEST', 20, y + 6);
-  doc.text('ALLOCATED ROOM', 90, y + 6);
-  doc.text('STAY DATES', 135, y + 6);
-  doc.text('STATUS', pageWidth - 20, y + 6, { align: 'right' });
+  doc.text('BILLED TO GUEST', margin + 4, y + 6);
+  if (metaCfg?.showRoomNumber !== false) doc.text('ALLOCATED ROOM', col2X, y + 6);
+  if (metaCfg?.showStayDates !== false) doc.text('STAY DATES', col3X, y + 6);
+  if (metaCfg?.showPaymentStatusBadge !== false) doc.text('STATUS', pageWidth - margin - 4, y + 6, { align: 'right' });
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10);
+  doc.setFontSize(9.5);
   doc.setTextColor(28, 25, 23);
-  doc.text(invoice.guestName, 20, y + 13);
-  doc.text(invoice.roomNumber, 90, y + 13);
-  doc.setFont('courier', 'normal');
-  doc.setFontSize(9);
-  doc.text(`${invoice.checkInDate} -> ${invoice.checkOutDate}`, 135, y + 13);
-  doc.setFont('courier', 'bold');
-  doc.setTextColor(invoice.paymentStatus === 'paid' ? 5 : 180, invoice.paymentStatus === 'paid' ? 150 : 83, 9);
-  doc.text(`${invoice.paymentStatus.toUpperCase()} (${invoice.paymentMethod.toUpperCase()})`, pageWidth - 20, y + 13, {
-    align: 'right',
-  });
+  doc.text(pdfText(invoice.guestName), margin + 4, y + 12.5);
+  if (metaCfg?.showRoomNumber !== false) doc.text(pdfText(invoice.roomNumber), col2X, y + 12.5);
+  if (metaCfg?.showStayDates !== false) {
+    doc.setFont('courier', 'normal');
+    doc.setFontSize(8.5);
+    doc.text(pdfText(`${invoice.checkInDate} -> ${invoice.checkOutDate}`), col3X, y + 12.5);
+  }
+  if (metaCfg?.showPaymentStatusBadge !== false) {
+    doc.setFont('courier', 'bold');
+    doc.setTextColor(invoice.paymentStatus === 'paid' ? 5 : 180, invoice.paymentStatus === 'paid' ? 150 : 83, 9);
+    doc.text(
+      pdfText(`${invoice.paymentStatus.toUpperCase()}${payCfg?.showPaymentMethod !== false ? ` (${invoice.paymentMethod.toUpperCase()})` : ''}`),
+      pageWidth - margin - 4,
+      y + 12.5,
+      { align: 'right' }
+    );
+  }
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8);
   doc.setTextColor(87, 83, 78);
-  doc.text(`${invoice.guestEmail} · ${invoice.guestPhone}`, 20, y + 20);
-  doc.text(`Booking Ref: ${invoice.bookingCode}`, 135, y + 20);
+  if (metaCfg?.showGuestContact !== false) {
+    doc.text(pdfText(`${invoice.guestEmail} | ${invoice.guestPhone}`), margin + 4, y + 19.5);
+  }
+  if (metaCfg?.showBookingCode !== false) {
+    doc.text(pdfText(`Booking Ref: ${invoice.bookingCode}`), col3X, y + 19.5);
+  }
+  if (metaCfg?.showOperatorActor !== false && invoice.operatorName) {
+    doc.text(pdfText(`Actor: ${invoice.operatorName}`), margin + 4, y + 24);
+  }
 
-  y += 34;
+  y += 33;
 
   // Table header
-  doc.setFillColor(120, 53, 15); // amber-900
-  doc.rect(16, y, pageWidth - 32, 8.5, 'F');
+  doc.setFillColor(120, 53, 15);
+  doc.rect(margin, y, pageWidth - margin * 2, 8.5, 'F');
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8);
+  doc.setFontSize(7.5);
   doc.setTextColor(255, 255, 255);
-  doc.text('PARTICULARS / DESCRIPTION', 20, y + 5.7);
-  doc.text('QTY', 124, y + 5.7, { align: 'center' });
-  doc.text(`RATE (${currency})`, 156, y + 5.7, { align: 'right' });
-  doc.text(`AMOUNT (${currency})`, pageWidth - 20, y + 5.7, { align: 'right' });
+  const qtyColX = pageWidth - margin - 52;
+  const rateColX = pageWidth - margin - 26;
+  doc.text(pdfText(liCfg?.showCodeColumn ? 'CODE / PARTICULARS' : 'PARTICULARS / DESCRIPTION'), margin + 4, y + 5.7);
+  if (liCfg?.showQuantityColumn !== false) doc.text('QTY', qtyColX, y + 5.7, { align: 'center' });
+  if (liCfg?.showRateColumn !== false) doc.text(`RATE (${currency})`, rateColX, y + 5.7, { align: 'right' });
+  doc.text(`AMOUNT (${currency})`, pageWidth - margin - 4, y + 5.7, { align: 'right' });
 
-  y += 13;
+  y += 12.5;
+  const descMaxWidth = qtyColX - margin - 12;
 
   invoice.items.forEach((item) => {
-    if (y > 245) {
+    if (y > pageHeight - 55) {
       doc.addPage();
-      y = 20;
+      y = margin + 8;
     }
-    const descLines = doc.splitTextToSize(item.description, 94);
+    const labelText = `${liCfg?.showCodeColumn && item.itemCode ? `[${item.itemCode}] ` : ''}${item.description}`;
+    const descLines = doc.splitTextToSize(pdfText(labelText), descMaxWidth);
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9);
+    doc.setFontSize(8.5);
     doc.setTextColor(28, 25, 23);
-    doc.text(descLines, 20, y);
+    doc.text(descLines, margin + 4, y);
 
     doc.setFont('courier', 'normal');
-    doc.text(String(item.quantity), 124, y, { align: 'center' });
-    doc.text(fmt(item.rateUSD), 156, y, { align: 'right' });
+    if (liCfg?.showQuantityColumn !== false) doc.text(String(item.quantity), qtyColX, y, { align: 'center' });
+    if (liCfg?.showRateColumn !== false) doc.text(fmt(item.rateUSD), rateColX, y, { align: 'right' });
     doc.setFont('courier', 'bold');
-    doc.text(fmt(item.amountUSD), pageWidth - 20, y, { align: 'right' });
+    doc.text(fmt(item.amountUSD), pageWidth - margin - 4, y, { align: 'right' });
 
-    const rowHeight = Math.max(7, descLines.length * 4.5 + 3);
+    const densityExtra = liCfg?.rowDensity === 'compact' ? 1.5 : liCfg?.rowDensity === 'spacious' ? 5 : 3;
+    const rowHeight = Math.max(6.5, descLines.length * 4.2 + densityExtra);
     doc.setDrawColor(231, 229, 228);
     doc.setLineWidth(0.2);
-    doc.line(16, y + rowHeight - 2.5, pageWidth - 16, y + rowHeight - 2.5);
+    doc.line(margin, y + rowHeight - 2.2, pageWidth - margin, y + rowHeight - 2.2);
     y += rowHeight;
   });
 
-  y += 6;
+  y += 5;
 
   // Totals Card on Right
-  const boxX = pageWidth - 96;
-  const boxW = 80;
+  const boxW = Math.min(82, (pageWidth - margin * 2) * 0.54);
+  const boxX = pageWidth - margin - boxW;
+  const leftNotesW = boxX - margin - 6;
+
+  let summaryRows = 1;
+  if (sumCfg?.showSubtotal !== false) summaryRows++;
+  if (sumCfg?.showDiscount !== false && invoice.discountAmountUSD > 0) summaryRows++;
+  if (sumCfg?.showServiceCharge !== false) summaryRows++;
+  if (sumCfg?.showTaxBreakdown !== false) summaryRows++;
+  if (sumCfg?.showRoundingAdjustment && invoice.roundingAdjustmentUSD) summaryRows++;
+  if (payCfg?.showAmountPaid !== false) summaryRows++;
+  if (payCfg?.showBalanceDue !== false) summaryRows++;
+  if (payCfg?.showChangeReturned && invoice.changeReturnedUSD) summaryRows++;
+
   doc.setFillColor(250, 250, 249);
   doc.setDrawColor(214, 211, 209);
-  doc.roundedRect(boxX, y, boxW, invoice.discountAmountUSD > 0 ? 48 : 42, 2, 2, 'FD');
+  doc.roundedRect(boxX, y, boxW, Math.max(36, summaryRows * 6 + 8), 2, 2, 'FD');
 
   let ty = y + 7;
   const drawTotalLine = (lbl: string, val: string, isBold = false) => {
     doc.setFont('helvetica', isBold ? 'bold' : 'normal');
-    doc.setFontSize(isBold ? 10 : 8.5);
+    doc.setFontSize(isBold ? 9.5 : 8);
     doc.setTextColor(28, 25, 23);
-    doc.text(lbl, boxX + 4, ty);
+    doc.text(pdfText(lbl), boxX + 3.5, ty);
     doc.setFont('courier', isBold ? 'bold' : 'normal');
-    doc.text(val, boxX + boxW - 4, ty, { align: 'right' });
-    ty += 6;
+    doc.text(pdfText(val), boxX + boxW - 3.5, ty, { align: 'right' });
+    ty += 5.8;
   };
 
-  drawTotalLine('Subtotal:', fmt(invoice.subtotalUSD));
-  if (invoice.discountAmountUSD > 0) {
+  if (sumCfg?.showSubtotal !== false) drawTotalLine('Subtotal:', fmt(invoice.subtotalUSD));
+  if (sumCfg?.showDiscount !== false && invoice.discountAmountUSD > 0) {
     drawTotalLine(`Discount (${invoice.discountPercent}%):`, `-${fmt(invoice.discountAmountUSD)}`);
   }
-  drawTotalLine(`${billSettings.serviceChargeLabel || 'Service Charge'} (${invoice.serviceChargePercent}%):`, `+${fmt(invoice.serviceChargeAmountUSD)}`);
-  drawTotalLine(`${billSettings.taxLabel || 'VAT'} (${invoice.taxPercent}%):`, `+${fmt(invoice.taxAmountUSD)}`);
-
-  doc.setDrawColor(146, 64, 14);
-  doc.line(boxX + 4, ty - 2, boxX + boxW - 4, ty - 2);
-  ty += 2;
-  drawTotalLine('GRAND TOTAL:', fmt(invoice.grandTotalUSD), true);
-  drawTotalLine('Amount Paid:', fmt(invoice.amountPaidUSD));
-  drawTotalLine('Balance Due:', fmt(invoice.balanceDueUSD), true);
-
-  // Left Terms & Signatory
-  doc.setFont('helvetica', 'italic');
-  doc.setFontSize(8.5);
-  doc.setTextColor(87, 83, 78);
-  const footerNoteLines = doc.splitTextToSize(`"${billSettings.footerNote || 'Thank you for staying with us.'}"`, 85);
-  doc.text(footerNoteLines, 16, y + 6);
-
-  if (billSettings.termsAndConditions) {
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
-    doc.setTextColor(120, 113, 108);
-    doc.text(doc.splitTextToSize(billSettings.termsAndConditions, 85), 16, y + 18);
+  if (sumCfg?.showServiceCharge !== false) {
+    drawTotalLine(`${billSettings.serviceChargeLabel || 'Service Charge'} (${invoice.serviceChargePercent}%):`, `+${fmt(invoice.serviceChargeAmountUSD)}`);
+  }
+  if (sumCfg?.showTaxBreakdown !== false) {
+    drawTotalLine(`${billSettings.taxLabel || 'VAT'} (${invoice.taxPercent}%):`, `+${fmt(invoice.taxAmountUSD)}`);
+  }
+  if (sumCfg?.showRoundingAdjustment && invoice.roundingAdjustmentUSD) {
+    drawTotalLine('Rounding Adj:', fmt(invoice.roundingAdjustmentUSD));
   }
 
-  // Signature block
-  const sigY = Math.max(ty + 18, y + 58);
-  doc.setDrawColor(168, 162, 158);
-  doc.line(pageWidth - 68, sigY, pageWidth - 16, sigY);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
-  doc.setTextColor(28, 25, 23);
-  doc.text(billSettings.authorizedSignatoryName || 'Authorized Signatory', pageWidth - 42, sigY + 5, { align: 'center' });
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.5);
-  doc.setTextColor(120, 113, 108);
-  doc.text(billSettings.authorizedSignatoryTitle || 'Front Office Manager', pageWidth - 42, sigY + 9.5, { align: 'center' });
+  doc.setDrawColor(146, 64, 14);
+  doc.line(boxX + 3.5, ty - 2, boxX + boxW - 3.5, ty - 2);
+  ty += 2;
+  if (sumCfg?.showGrandTotal !== false) drawTotalLine('GRAND TOTAL:', fmt(invoice.grandTotalUSD), true);
+  if (payCfg?.showAmountPaid !== false) drawTotalLine('Amount Paid:', fmt(invoice.amountPaidUSD));
+  if (payCfg?.showBalanceDue !== false) drawTotalLine('Balance Due:', fmt(invoice.balanceDueUSD), true);
+  if (payCfg?.showChangeReturned && invoice.changeReturnedUSD) {
+    drawTotalLine('Change Returned:', fmt(invoice.changeReturnedUSD));
+  }
+
+  // Left Amount in Words + Terms & Remarks
+  let leftY = y + 5;
+  if (sumCfg?.showAmountInWords !== false) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.5);
+    doc.setTextColor(120, 53, 15);
+    const wordsLines = doc.splitTextToSize(pdfText(`In Words: ${numberToCurrencyWords(convertedGrandTotal, currency)}`), leftNotesW);
+    doc.text(wordsLines, margin, leftY);
+    leftY += wordsLines.length * 4 + 3;
+  }
+
+  if (payCfg?.showReferenceId && invoice.paymentReferenceId) {
+    doc.setFont('courier', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(68, 64, 60);
+    doc.text(pdfText(`Payment Ref: ${invoice.paymentReferenceId}`), margin, leftY);
+    leftY += 5;
+  }
+
+  if (ftrCfg?.showRemarksNote !== false && billSettings.footerNote) {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(8);
+    doc.setTextColor(87, 83, 78);
+    const footerNoteLines = doc.splitTextToSize(pdfText(`"${billSettings.footerNote}"`), leftNotesW);
+    doc.text(footerNoteLines, margin, leftY);
+    leftY += footerNoteLines.length * 4 + 3;
+  }
+
+  if (ftrCfg?.showTermsAndConditions !== false && billSettings.termsAndConditions) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(120, 113, 108);
+    doc.text(doc.splitTextToSize(pdfText(billSettings.termsAndConditions), leftNotesW), margin, leftY);
+  }
+
+  const footerTopY = Math.max(ty + 14, leftY + 14, y + 48);
+
+  if (ftrCfg?.showBarcode !== false) {
+    doc.setDrawColor(41, 37, 36);
+    for (let i = 0; i < 34; i++) {
+      doc.setLineWidth(i % 4 === 0 ? 0.6 : 0.25);
+      doc.line(margin + i * 1.4, footerTopY - 2, margin + i * 1.4, footerTopY + 7);
+    }
+    doc.setFont('courier', 'normal');
+    doc.setFontSize(6.5);
+    doc.setTextColor(87, 83, 78);
+    doc.text(pdfText(`${invoice.invoiceNumber} · ${activeCopyLabel}`), margin, footerTopY + 10.5);
+  }
+
+  if (ftrCfg?.showSignatoryStamp !== false) {
+    doc.setDrawColor(168, 162, 158);
+    doc.setLineWidth(0.3);
+    doc.line(pageWidth - margin - 52, footerTopY + 2, pageWidth - margin, footerTopY + 2);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(28, 25, 23);
+    doc.text(pdfText(billSettings.authorizedSignatoryName || 'Authorized Signatory'), pageWidth - margin - 26, footerTopY + 6.5, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(120, 113, 108);
+    doc.text(pdfText(billSettings.authorizedSignatoryTitle || 'Front Office Manager'), pageWidth - margin - 26, footerTopY + 10.5, { align: 'center' });
+  }
 
   doc.save(safeFilename(`Kamal_Hotel_Invoice_${invoice.invoiceNumber}`));
 }
@@ -598,9 +1065,9 @@ export function downloadKeycardSlipPdf(
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.setTextColor(68, 64, 60);
-  doc.text('• Order Room Dining & Ground-Floor Grill', 88, y + 46);
-  doc.text('• Audio Intercom directly to Reception', 88, y + 52);
-  doc.text('• Live Folios & Housekeeping Requests', 88, y + 58);
+  doc.text('- Order Room Dining & Ground-Floor Grill', 88, y + 46);
+  doc.text('- Audio Intercom directly to Reception', 88, y + 52);
+  doc.text('- Live Folios & Housekeeping Requests', 88, y + 58);
 
   y += 78;
 
@@ -845,7 +1312,7 @@ export function downloadPrintableHtml(
   const rawText = targetEl?.innerText || 'Document content unavailable.';
   const lines = rawText
     .split('\n')
-    .map((l) => l.trim())
+    .map((l) => pdfText(l.trim()))
     .filter(Boolean);
 
   doc.setFont('helvetica', 'normal');

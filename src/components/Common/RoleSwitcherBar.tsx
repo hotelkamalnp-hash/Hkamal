@@ -21,13 +21,10 @@ interface RoleSwitcherBarProps {
   setCurrentView: (view: 'guest' | 'dashboard' | 'in_room_guest') => void;
 }
 
-export const RoleSwitcherBar: React.FC<RoleSwitcherBarProps> = ({
+const RoleSwitcherBarInner: React.FC<RoleSwitcherBarProps> = ({
   currentView,
   setCurrentView,
 }) => {
-  if (!import.meta.env.DEV) {
-    return null;
-  }
 
   const { 
     activeRole, 
@@ -232,3 +229,7 @@ export const RoleSwitcherBar: React.FC<RoleSwitcherBarProps> = ({
     </div>
   );
 };
+
+export const RoleSwitcherBar: React.FC<RoleSwitcherBarProps> = import.meta.env.DEV
+  ? RoleSwitcherBarInner
+  : () => null;

@@ -201,14 +201,16 @@ export const ReceptionDesk: React.FC = () => {
     const roomCatalog = rooms.find((r) => r.type === unit?.roomType) || rooms[0];
     const rateUSD = roomCatalog.pricePerNightUSD;
     const subtotalUSD = rateUSD * nights;
-    const scUSD = subtotalUSD * 0.10;
-    const vatUSD = (subtotalUSD + scUSD) * 0.13;
+    const scRate = (billSettings.serviceChargePercent ?? 10) / 100;
+    const taxRate = (billSettings.taxPercent ?? 13) / 100;
+    const scUSD = subtotalUSD * scRate;
+    const vatUSD = (subtotalUSD + scUSD) * taxRate;
     const totalUSD = Math.round((subtotalUSD + scUSD + vatUSD) * 100) / 100;
 
     const checkInDate = new Date().toISOString().split('T')[0];
     const checkOutDate = new Date(Date.now() + nights * 86400000).toISOString().split('T')[0];
 
-    // Create booking
+    // Create booking (automatically sets unit occupied, issues PIN, and creates folio invoice)
     const newBooking = createBooking({
       guestName,
       guestEmail: guestEmail || `${guestName.toLowerCase().replace(/\s+/g, '')}@example.com`,
@@ -217,6 +219,8 @@ export const ReceptionDesk: React.FC = () => {
       roomTypeId: roomCatalog.id,
       roomName: `${roomCatalog.name} (Room ${selectedRoomNumber})`,
       roomType: roomCatalog.type,
+      assignedRoomNumber: unit?.roomNumber || selectedRoomNumber,
+      assignedFloor: unit?.floor,
       checkInDate,
       checkOutDate,
       nights,
@@ -230,6 +234,7 @@ export const ReceptionDesk: React.FC = () => {
       paymentStatus: advanceDepositUSD >= totalUSD ? 'paid' : 'pending',
       paymentMethod,
       bookingStatus: 'checked-in',
+      advanceDepositUSD,
       specialRequests: `Walk-in Front Desk check-in. ID: ${idDocumentNumber || 'Verified'}. Deposit: $${advanceDepositUSD}`,
     });
 
@@ -247,18 +252,12 @@ export const ReceptionDesk: React.FC = () => {
       setFlagWalkInAsVip(false);
     }
 
-    // Mark room unit occupied
-    checkInRoomUnit(selectedRoomNumber, guestName, newBooking.bookingCode);
-
-    // Generate Keycard passcode
+    // Issue synchronous Keycard QR session for immediate front-desk handoff
     const session = generateNewRoomPasscode(
       `Room ${selectedRoomNumber}`,
       newBooking.bookingCode,
       guestName
     );
-
-    // Create master invoice
-    generateInvoiceForBooking(newBooking.id);
 
     showToast('Guest Checked In', `Room ${selectedRoomNumber} allocated to ${guestName}. Passcode: ${session.passcode}`, 'success');
     setSelectedSessionForQr(session);

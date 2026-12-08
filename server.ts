@@ -15,8 +15,8 @@ import {
   getServerSmtpSettings,
   listStaffDirectory,
   redactSmtpSettings,
+  requireAnyPermission,
   requireAuth,
-  requireRole,
   resolveAuthFromRequest,
   revokeSessionId,
   saveServerSmtpSettings,
@@ -37,7 +37,7 @@ import {
   saveOtpChallenge,
 } from './server/db.ts';
 import { registerPmsRoutes } from './server/pmsRoutes.ts';
-import { attachWebSocketServer } from './server/realtime.ts';
+import { attachWebSocketServer, broadcastRealtimeEvent } from './server/realtime.ts';
 import { startBackgroundWorkers } from './server/jobs.ts';
 
 interface GroundedSource {
@@ -437,11 +437,33 @@ export function createApiApp(): express.Express {
   }
   app.use('/uploads', express.static(localUploadDir));
 
-  // Baseline security headers (preserve iframe embed compatibility for preview)
-  app.use((_req, res, next) => {
+  // Baseline security headers & scoped CORS (supports cross-origin VITE_API_BASE_URL without opening wildcard credentials)
+  const configuredCorsOrigins = (process.env.ALLOWED_CORS_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('X-XSS-Protection', '0');
+
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const isAllowedOrigin =
+      Boolean(reqOrigin) &&
+      (configuredCorsOrigins.includes(reqOrigin) ||
+        reqOrigin === 'https://hotelkamalnp-hash.github.io' ||
+        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(reqOrigin));
+    if (isAllowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
     next();
   });
 
@@ -533,11 +555,15 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const refreshed = signSessionToken(resolved.user, {
+      supabaseAccessToken: resolved.payload?.supabaseAccessToken,
+    });
     res.json({
       ok: true,
       authenticated: true,
       user: resolved.user,
-      expiresAt: resolved.payload?.exp ? resolved.payload.exp * 1000 : null,
+      token: refreshed.token,
+      expiresAt: resolved.payload?.exp ? resolved.payload.exp * 1000 : refreshed.expiresAt,
     });
   });
 
@@ -545,7 +571,7 @@ export function createApiApp(): express.Express {
   app.get(
     '/api/auth/staff',
     requireAuth,
-    requireRole(['super_admin', 'admin', 'hotel_manager']),
+    requireAnyPermission(['manage_staff', 'all_access', 'edit_cms', 'view_audit_logs']),
     async (_req: AuthenticatedRequest, res: Response) => {
       const staffList = await listStaffDirectory();
       res.json({ ok: true, staff: staffList });
@@ -555,7 +581,7 @@ export function createApiApp(): express.Express {
   app.post(
     '/api/auth/staff',
     requireAuth,
-    requireRole(['super_admin']),
+    requireAnyPermission(['manage_staff', 'all_access']),
     async (req: AuthenticatedRequest, res: Response) => {
       const result = await createStaffAccount({
         name: String(req.body?.name || ''),
@@ -565,11 +591,13 @@ export function createApiApp(): express.Express {
         password: String(req.body?.password || ''),
         role: req.body?.role,
         department: String(req.body?.department || 'Hotel Operations'),
+        permissions: Array.isArray(req.body?.permissions) ? req.body.permissions : undefined,
       });
       if (!result.ok) {
         res.status(result.status).json({ ok: false, error: result.error });
         return;
       }
+      broadcastRealtimeEvent('staff:updated', { user: result.user }, 'staff');
       res.status(201).json({ ok: true, user: result.user });
     }
   );
@@ -577,12 +605,15 @@ export function createApiApp(): express.Express {
   app.patch(
     '/api/auth/staff/:id',
     requireAuth,
-    requireRole(['super_admin']),
+    requireAnyPermission(['manage_staff', 'all_access']),
     async (req: AuthenticatedRequest, res: Response) => {
       const result = await updateStaffAccount(String(req.params.id), {
         name: typeof req.body?.name === 'string' ? req.body.name : undefined,
         username: typeof req.body?.username === 'string' ? req.body.username : undefined,
+        email: typeof req.body?.email === 'string' ? req.body.email : undefined,
+        phone: typeof req.body?.phone === 'string' ? req.body.phone : undefined,
         role: req.body?.role,
+        permissions: Array.isArray(req.body?.permissions) ? req.body.permissions : undefined,
         status: req.body?.status,
         department: typeof req.body?.department === 'string' ? req.body.department : undefined,
         password: typeof req.body?.password === 'string' && req.body.password.trim()
@@ -593,6 +624,7 @@ export function createApiApp(): express.Express {
         res.status(result.status).json({ ok: false, error: result.error });
         return;
       }
+      broadcastRealtimeEvent('staff:updated', { user: result.user }, 'staff');
       res.json({ ok: true, user: result.user });
     }
   );
@@ -600,7 +632,7 @@ export function createApiApp(): express.Express {
   app.patch(
     '/api/auth/staff/:id/password',
     requireAuth,
-    requireRole(['super_admin']),
+    requireAnyPermission(['manage_staff', 'all_access']),
     async (req: AuthenticatedRequest, res: Response) => {
       const newPassword = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
       if (!newPassword || newPassword.length < 8) {
@@ -615,6 +647,7 @@ export function createApiApp(): express.Express {
         res.status(result.status).json({ ok: false, error: result.error });
         return;
       }
+      broadcastRealtimeEvent('staff:updated', { user: result.user }, 'staff');
       res.json({ ok: true, user: result.user, message: 'Password updated securely.' });
     }
   );
@@ -622,13 +655,15 @@ export function createApiApp(): express.Express {
   app.delete(
     '/api/auth/staff/:id',
     requireAuth,
-    requireRole(['super_admin']),
+    requireAnyPermission(['manage_staff', 'all_access']),
     async (req: AuthenticatedRequest, res: Response) => {
-      const result = await deleteStaffAccount(String(req.params.id));
+      const targetId = String(req.params.id);
+      const result = await deleteStaffAccount(targetId);
       if (!result.ok) {
         res.status(result.status).json({ ok: false, error: result.error });
         return;
       }
+      broadcastRealtimeEvent('staff:deleted', { id: targetId }, 'staff');
       res.json({ ok: true });
     }
   );
@@ -637,7 +672,7 @@ export function createApiApp(): express.Express {
   app.get(
     '/api/settings/smtp',
     requireAuth,
-    requireRole(['super_admin', 'admin']),
+    requireAnyPermission(['manage_smtp', 'all_access']),
     (_req: AuthenticatedRequest, res: Response) => {
       res.json({
         ok: true,
@@ -649,7 +684,7 @@ export function createApiApp(): express.Express {
   app.put(
     '/api/settings/smtp',
     requireAuth,
-    requireRole(['super_admin', 'admin']),
+    requireAnyPermission(['manage_smtp', 'all_access']),
     (req: AuthenticatedRequest, res: Response) => {
       const body = req.body || {};
       const redacted = saveServerSmtpSettings({
@@ -686,7 +721,7 @@ export function createApiApp(): express.Express {
   app.post(
     '/api/email/test-smtp',
     requireAuth,
-    requireRole(['super_admin', 'admin']),
+    requireAnyPermission(['manage_smtp', 'all_access']),
     async (req: AuthenticatedRequest, res: Response) => {
       const testEmail =
         typeof req.body?.testEmail === 'string' ? req.body.testEmail.trim() : '';

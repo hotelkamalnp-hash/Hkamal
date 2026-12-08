@@ -14,7 +14,8 @@ import {
 } from '../../types/hotel';
 import { getThemeClasses, formatCurrency, convertPrice } from '../../utils/theme';
 import { downloadBookingVoucherPdf } from '../../utils/printUtility';
-import { SUPABASE_SQL_SCHEMA, getSupabaseClient } from '../../services/supabase';
+import { SUPABASE_SQL_SCHEMA, getSupabaseClient, STATIC_ROLE_PERMISSIONS, StaticStaffRole, PERMISSION_CATALOG, RBAC_ROLE_PRESETS } from '../../services/supabase';
+import { apiFetch } from '../../utils/apiClient';
 import { 
   LayoutDashboard, 
   CalendarDays, 
@@ -282,6 +283,10 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
   const [editingReview, setEditingReview] = useState<GuestReview | null>(null);
   const [editingFaq, setEditingFaq] = useState<FaqItem | null>(null);
   const [editingStaffMember, setEditingStaffMember] = useState<StaffUser | null>(null);
+  const [addStaffRole, setAddStaffRole] = useState<StaffRole>('receptionist');
+  const [addStaffPerms, setAddStaffPerms] = useState<string[]>([...STATIC_ROLE_PERMISSIONS.receptionist]);
+  const [editStaffRole, setEditStaffRole] = useState<StaffRole>('receptionist');
+  const [editStaffPerms, setEditStaffPerms] = useState<string[]>([]);
   const [pendingDeleteRoomId, setPendingDeleteRoomId] = useState<string | null>(null);
 
   const uploadRoomImageToStorage = async (file: File): Promise<string | null> => {
@@ -296,10 +301,9 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
           reader.readAsDataURL(file);
         });
 
-        const uploadRes = await fetch('/api/media/upload-direct', {
+        const uploadRes = await apiFetch('/api/media/upload-direct', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
           body: JSON.stringify({
             fileName: file.name,
             contentType: file.type || 'image/jpeg',
@@ -416,6 +420,13 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
     return activeUser.permissions.includes('all_access') || activeUser.permissions.includes(perm);
   };
 
+  const hasAnyPermission = (perms: string[]): boolean => {
+    if (activeRole === 'super_admin') return true;
+    if (!activeUser) return false;
+    if (activeUser.permissions.includes('all_access')) return true;
+    return perms.some((p) => activeUser.permissions.includes(p));
+  };
+
   // Filtered Bookings (Memoized for performance)
   const filteredBookings = React.useMemo(() => {
     const q = bookingSearch.toLowerCase();
@@ -485,44 +496,40 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
   useModalDismiss(Boolean(selectedStaffForPassword), () => setSelectedStaffForPassword(null));
 
   const getDefaultPermissionsForRole = (role: StaffRole): string[] => {
-    if (role === 'super_admin') {
-      return ['all_access', 'manage_staff', 'edit_cms', 'modify_rates', 'manage_bookings', 'manage_rooms', 'view_finances', 'view_audit_logs', 'supabase_sync'];
-    }
-    if (role === 'admin') {
-      return ['edit_cms', 'modify_rates', 'manage_bookings', 'manage_rooms', 'view_finances', 'manage_coupons', 'process_checkin'];
-    }
-    if (role === 'hotel_manager') {
-      return ['manage_bookings', 'manage_rooms', 'modify_rates', 'process_checkin', 'view_finances', 'view_audit_logs'];
-    }
-    if (role === 'restaurant_owner') {
-      return ['manage_restaurant_pos', 'view_dining_revenue', 'manage_menu_specials', 'view_kot', 'manage_inventory'];
-    }
-    if (role === 'receptionist') {
-      return ['process_checkin', 'manage_bookings', 'view_availability'];
-    }
-    if (role === 'chef') {
-      return ['view_dining_orders', 'manage_menu_specials', 'view_breakfast_counts'];
-    }
-    if (role === 'waiter') {
-      return ['view_dining_orders', 'room_service_dispatch', 'view_guest_preferences'];
-    }
-    if (role === 'housekeeping') {
-      return ['manage_rooms_cleanliness', 'view_availability'];
-    }
-    return ['view_availability'];
+    const mapped = STATIC_ROLE_PERMISSIONS[role as StaticStaffRole];
+    return mapped ? [...mapped] : ['view_availability'];
+  };
+
+  const toggleStaffPermissionItem = (list: string[], key: string): string[] =>
+    list.includes(key) ? list.filter((p) => p !== key) : [...list, key];
+
+  const openAddStaffModal = () => {
+    setAddStaffRole('receptionist');
+    setAddStaffPerms(getDefaultPermissionsForRole('receptionist'));
+    setIsAddStaffOpen(true);
+  };
+
+  const openEditStaffModal = (member: StaffUser) => {
+    setEditingStaffMember(member);
+    setEditStaffRole(member.role);
+    setEditStaffPerms(
+      Array.isArray(member.permissions) && member.permissions.length > 0
+        ? [...member.permissions]
+        : getDefaultPermissionsForRole(member.role)
+    );
   };
 
   // Handle Staff Form Submit
   const handleSaveStaff = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const formData = new FormData(e.currentTarget);
-    const role = formData.get('role') as StaffRole;
+    const role = addStaffRole;
     const rawPassword = String(formData.get('password') || '').trim();
     if (rawPassword.length < 8) {
       showToast('Password Policy', 'Staff password must be at least 8 characters.', 'warning');
       return;
     }
-    const permissions = getDefaultPermissionsForRole(role);
+    const permissions = addStaffPerms.length > 0 ? [...addStaffPerms] : getDefaultPermissionsForRole(role);
 
     await addStaff({
       name: formData.get('name') as string,
@@ -691,44 +698,44 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
             { id: 'overview', group: 'Overview', label: 'Overview & KPIs', icon: <LayoutDashboard className="w-4 h-4 shrink-0" />, perm: true },
             { id: 'ops_guide', group: 'Overview', label: 'Operations Guide', icon: <BookOpen className="w-4 h-4 shrink-0" />, perm: true },
             { id: 'notifications', group: 'Overview', label: `Alerts (${notifications.length})`, icon: <Bell className="w-4 h-4 shrink-0" />, perm: true },
-            { id: 'perf_monitor', group: 'Overview', label: 'Performance & Cache Monitor', icon: <Activity className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' },
+            { id: 'perf_monitor', group: 'Overview', label: 'Performance & Cache Monitor', icon: <Activity className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['all_access', 'edit_cms', 'view_audit_logs']) },
 
-            { id: 'reception', group: 'Front Office', label: 'Front Desk & GRC Check-in', icon: <ConciergeBell className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' },
-            { id: 'bookings', group: 'Front Office', label: `Reservations (${bookings.length})`, icon: <CalendarDays className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' },
-            { id: 'passcodes', group: 'Front Office', label: 'Guest Passcodes & PINs', icon: <Key className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' },
-            { id: 'digital_keycards', group: 'Front Office', label: 'Digital Keycards (QR)', icon: <QrCode className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' },
-            { id: 'vip_guests', group: 'Front Office', label: `VIP Guests (${vipGuestProfiles.filter((v) => v.isActive).length})`, icon: <Crown className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' },
-            { id: 'intercom', group: 'Front Office', label: unreadChatMessagesCount > 0 ? `Guest Intercom (${unreadChatMessagesCount})` : 'Guest Intercom & Chat', icon: <MessageSquare className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' || activeRole === 'waiter' },
-            { id: 'surveys', group: 'Front Office', label: 'Guest Surveys & Feedback', icon: <Star className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' || activeRole === 'restaurant_owner' },
+            { id: 'reception', group: 'Front Office', label: 'Front Desk & GRC Check-in', icon: <ConciergeBell className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['process_checkin', 'manage_bookings']) },
+            { id: 'bookings', group: 'Front Office', label: `Reservations (${bookings.length})`, icon: <CalendarDays className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_bookings', 'process_checkin']) },
+            { id: 'passcodes', group: 'Front Office', label: 'Guest Passcodes & PINs', icon: <Key className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['process_checkin', 'manage_bookings']) },
+            { id: 'digital_keycards', group: 'Front Office', label: 'Digital Keycards (QR)', icon: <QrCode className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['process_checkin', 'manage_bookings']) },
+            { id: 'vip_guests', group: 'Front Office', label: `VIP Guests (${vipGuestProfiles.filter((v) => v.isActive).length})`, icon: <Crown className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['process_checkin', 'manage_bookings']) },
+            { id: 'intercom', group: 'Front Office', label: unreadChatMessagesCount > 0 ? `Guest Intercom (${unreadChatMessagesCount})` : 'Guest Intercom & Chat', icon: <MessageSquare className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['process_checkin', 'manage_bookings', 'room_service_dispatch']) },
+            { id: 'surveys', group: 'Front Office', label: 'Guest Surveys & Feedback', icon: <Star className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['process_checkin', 'manage_bookings', 'view_dining_revenue', 'view_audit_logs']) },
 
-            { id: 'waiter_pos', group: 'Dining & Kitchen', label: 'Waiter POS & Dine-in Tables', icon: <UtensilsCrossed className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'restaurant_owner' || activeRole === 'hotel_manager' || activeRole === 'waiter' },
-            { id: 'kitchen_kds', group: 'Dining & Kitchen', label: 'Kitchen Display (KDS)', icon: <ChefHat className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'restaurant_owner' || activeRole === 'hotel_manager' || activeRole === 'chef' },
-            { id: 'restaurant', group: 'Dining & Kitchen', label: 'Ground-Floor Dining & POS', icon: <Utensils className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'restaurant_owner' || activeRole === 'hotel_manager' || activeRole === 'chef' || activeRole === 'waiter' },
-            { id: 'service_requests', group: 'Dining & Kitchen', label: totalOpenService > 0 ? `Service Requests (${totalOpenService})` : 'Service Requests', icon: <Bell className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' || activeRole === 'restaurant_owner' || activeRole === 'waiter' || activeRole === 'chef' || activeRole === 'housekeeping' },
-            { id: 'inventory', group: 'Dining & Kitchen', label: 'Stock & Inventory', icon: <Boxes className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'restaurant_owner' || activeRole === 'hotel_manager' || activeRole === 'chef' || activeRole === 'housekeeping' },
+            { id: 'waiter_pos', group: 'Dining & Kitchen', label: 'Waiter POS & Dine-in Tables', icon: <UtensilsCrossed className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_restaurant_pos', 'room_service_dispatch']) },
+            { id: 'kitchen_kds', group: 'Dining & Kitchen', label: 'Kitchen Display (KDS)', icon: <ChefHat className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_menu_specials', 'view_kot', 'all_access']) },
+            { id: 'restaurant', group: 'Dining & Kitchen', label: 'Ground-Floor Dining & POS', icon: <Utensils className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_restaurant_pos', 'view_dining_orders', 'manage_menu_specials']) },
+            { id: 'service_requests', group: 'Dining & Kitchen', label: totalOpenService > 0 ? `Service Requests (${totalOpenService})` : 'Service Requests', icon: <Bell className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['room_service_dispatch', 'view_dining_orders', 'manage_rooms_cleanliness', 'process_checkin']) },
+            { id: 'inventory', group: 'Dining & Kitchen', label: 'Stock & Inventory', icon: <Boxes className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_inventory', 'manage_rooms_cleanliness']) },
 
-            { id: 'housekeeping', group: 'Housekeeping', label: openAmenities > 0 ? `Housekeeping (${openAmenities} Req)` : 'Housekeeping & Turnaround', icon: <Sparkles className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'housekeeping' },
-            { id: 'express_turnover', group: 'Housekeeping', label: `Express Turnover (${expressTurnovers.filter((j) => j.status !== 'completed').length})`, icon: <Zap className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'housekeeping' || activeRole === 'receptionist' },
-            { id: 'maintenance', group: 'Housekeeping', label: 'Maintenance & Checklist', icon: <Wrench className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'housekeeping' || activeRole === 'receptionist' },
-            { id: 'lost_found', group: 'Housekeeping', label: `Lost & Found (${lostAndFound.filter((i) => i.status === 'stored').length})`, icon: <ArchiveRestore className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'housekeeping' || activeRole === 'receptionist' },
-            { id: 'room_floors', group: 'Housekeeping', label: 'Rooms & Floors Manager', icon: <Layers className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' },
-            { id: 'rooms', group: 'Housekeeping', label: `Room Inventory (${rooms.length})`, icon: <BedDouble className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' || activeRole === 'housekeeping' },
+            { id: 'housekeeping', group: 'Housekeeping', label: openAmenities > 0 ? `Housekeeping (${openAmenities} Req)` : 'Housekeeping & Turnaround', icon: <Sparkles className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_rooms_cleanliness']) },
+            { id: 'express_turnover', group: 'Housekeeping', label: `Express Turnover (${expressTurnovers.filter((j) => j.status !== 'completed').length})`, icon: <Zap className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_rooms_cleanliness', 'process_checkin']) },
+            { id: 'maintenance', group: 'Housekeeping', label: 'Maintenance & Checklist', icon: <Wrench className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_rooms_cleanliness', 'process_checkin']) },
+            { id: 'lost_found', group: 'Housekeeping', label: `Lost & Found (${lostAndFound.filter((i) => i.status === 'stored').length})`, icon: <ArchiveRestore className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_rooms_cleanliness', 'process_checkin']) },
+            { id: 'room_floors', group: 'Housekeeping', label: 'Rooms & Floors Manager', icon: <Layers className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['assign_rooms', 'manage_rooms']) },
+            { id: 'rooms', group: 'Housekeeping', label: `Room Inventory (${rooms.length})`, icon: <BedDouble className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_rooms', 'assign_rooms', 'manage_rooms_cleanliness']) },
 
-            { id: 'billing', group: 'Finance & Billing', label: 'Billing & Folios (5 Templates)', icon: <Receipt className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' },
-            { id: 'dynamic_invoicing', group: 'Finance & Billing', label: 'Dynamic Invoicing', icon: <Calculator className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' },
-            { id: 'accounting', group: 'Finance & Billing', label: 'Accounting & P&L', icon: <BarChart3 className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'restaurant_owner' || activeRole === 'hotel_manager' },
-            { id: 'coupons', group: 'Finance & Billing', label: 'Coupons & Vouchers', icon: <Ticket className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'receptionist' },
-            { id: 'night_audit', group: 'Finance & Billing', label: 'Night Audit & Day Close', icon: <Moon className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' },
+            { id: 'billing', group: 'Finance & Billing', label: 'Billing & Folios (5 Templates)', icon: <Receipt className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['print_bills', 'view_finances']) },
+            { id: 'dynamic_invoicing', group: 'Finance & Billing', label: 'Dynamic Invoicing', icon: <Calculator className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['print_bills', 'view_finances']) },
+            { id: 'accounting', group: 'Finance & Billing', label: 'Accounting & P&L', icon: <BarChart3 className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['view_finances', 'view_dining_revenue']) },
+            { id: 'coupons', group: 'Finance & Billing', label: 'Coupons & Vouchers', icon: <Ticket className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_coupons']) },
+            { id: 'night_audit', group: 'Finance & Billing', label: 'Night Audit & Day Close', icon: <Moon className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['run_night_audit', 'view_finances']) },
 
-            { id: 'cms', group: 'Admin & CMS', label: 'CMS Page & Rates Editor', icon: <Sliders className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' },
-            { id: 'media', group: 'Admin & CMS', label: 'Hero & Photos CMS', icon: <ImageIcon className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' },
-            { id: 'staff', group: 'Admin & CMS', label: `Staff & RBAC (${staff.length})`, icon: <Users className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' },
-            { id: 'admin_users', group: 'Admin & CMS', label: 'Staff Credentials & Balancer', icon: <ShieldAlert className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' },
-            { id: 'shift_scheduling', group: 'Admin & CMS', label: 'Shift Scheduling', icon: <CalendarClock className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' || activeRole === 'restaurant_owner' || activeRole === 'receptionist' || activeRole === 'housekeeping' },
-            { id: 'audit', group: 'Admin & CMS', label: `Audit Logs (${auditLogs.length})`, icon: <ShieldCheck className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' || activeRole === 'admin' || activeRole === 'hotel_manager' },
-            { id: 'supabase', group: 'Admin & CMS', label: 'Supabase Backend & DB', icon: <Database className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' },
-            { id: 'tenant_setup', group: 'Admin & CMS', label: 'Tenant Onboarding & Setup', icon: <Building2 className="w-4 h-4 shrink-0" />, perm: activeRole === 'super_admin' },
-            { id: 'qa_test_suite', group: 'Admin & CMS', label: 'Operational QA Test Bench', icon: <Terminal className="w-4 h-4 shrink-0" />, perm: import.meta.env.DEV || activeRole === 'super_admin' || activeRole === 'admin' },
+            { id: 'cms', group: 'Admin & CMS', label: 'CMS Page & Rates Editor', icon: <Sliders className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['edit_cms']) },
+            { id: 'media', group: 'Admin & CMS', label: 'Hero & Photos CMS', icon: <ImageIcon className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['edit_cms']) },
+            { id: 'staff', group: 'Admin & CMS', label: `Staff & RBAC (${staff.length})`, icon: <Users className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_staff', 'all_access']) },
+            { id: 'admin_users', group: 'Admin & CMS', label: 'Staff Credentials & Balancer', icon: <ShieldAlert className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_staff', 'all_access']) },
+            { id: 'shift_scheduling', group: 'Admin & CMS', label: 'Shift Scheduling', icon: <CalendarClock className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['manage_staff', 'edit_cms', 'view_dining_revenue', 'process_checkin', 'manage_rooms_cleanliness', 'manage_restaurant_pos', 'view_audit_logs']) },
+            { id: 'audit', group: 'Admin & CMS', label: `Audit Logs (${auditLogs.length})`, icon: <ShieldCheck className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['view_audit_logs']) },
+            { id: 'supabase', group: 'Admin & CMS', label: 'Supabase Backend & DB', icon: <Database className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['supabase_sync', 'all_access']) },
+            { id: 'tenant_setup', group: 'Admin & CMS', label: 'Tenant Onboarding & Setup', icon: <Building2 className="w-4 h-4 shrink-0" />, perm: hasAnyPermission(['supabase_sync', 'all_access']) },
+            { id: 'qa_test_suite', group: 'Admin & CMS', label: 'Operational QA Test Bench', icon: <Terminal className="w-4 h-4 shrink-0" />, perm: import.meta.env.DEV || hasAnyPermission(['all_access', 'edit_cms']) },
           ];
           const navItems = rawNavItems.filter((tab) => tab.perm);
 
@@ -884,16 +891,10 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
             <RoomHeatmapWidget />
 
             {/* Front Desk Wake-Up Call Queue & Alerts */}
-            {(activeRole === 'super_admin' ||
-              activeRole === 'admin' ||
-              activeRole === 'hotel_manager' ||
-              activeRole === 'receptionist') && <WakeUpCallFrontDeskPanel compact />}
+            {hasAnyPermission(['process_checkin', 'manage_bookings']) && <WakeUpCallFrontDeskPanel compact />}
 
             {/* Aggregated Manager Feedback & Post-Checkout Survey Summary */}
-            {(activeRole === 'super_admin' ||
-              activeRole === 'admin' ||
-              activeRole === 'hotel_manager' ||
-              activeRole === 'restaurant_owner') && (
+            {hasAnyPermission(['view_finances', 'view_dining_revenue', 'view_audit_logs', 'edit_cms']) && (
               <GuestSurveyFeedbackPanel
                 compact
                 onOpenFullConsole={() => setActiveTab('surveys')}
@@ -1465,77 +1466,81 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
                             (e.target as HTMLImageElement).src = './assets/images/room_deluxe_suite_1793848735141.jpg';
                           }}
                         />
-                        <label className="absolute inset-0 bg-stone-950/75 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center text-white cursor-pointer p-1 text-center">
-                          <Upload className="w-4 h-4 mb-1 text-amber-400" />
-                          <span className="text-[9px] font-bold leading-tight">Upload Image</span>
-                          <input
-                            type="file"
-                            accept="image/*"
-                            disabled={isUploadingRoomImage}
-                            onChange={async (e) => {
-                              const file = e.target.files?.[0];
-                              e.target.value = '';
-                              if (!file) return;
-                              const url = await uploadRoomImageToStorage(file);
-                              if (url) {
-                                updateRoom(room.id, { images: [url, ...room.images.slice(1)] });
-                                showToast('Room Photo Stored', `High-quality photo saved to Supabase Storage for ${room.name}.`, 'success');
-                              }
-                            }}
-                            className="sr-only"
-                          />
-                        </label>
+                        {hasPermission('manage_rooms') && (
+                          <label className="absolute inset-0 bg-stone-950/75 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center text-white cursor-pointer p-1 text-center">
+                            <Upload className="w-4 h-4 mb-1 text-amber-400" />
+                            <span className="text-[9px] font-bold leading-tight">Upload Image</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              disabled={isUploadingRoomImage}
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = '';
+                                if (!file) return;
+                                const url = await uploadRoomImageToStorage(file);
+                                if (url) {
+                                  updateRoom(room.id, { images: [url, ...room.images.slice(1)] });
+                                  showToast('Room Photo Stored', `High-quality photo saved to Supabase Storage for ${room.name}.`, 'success');
+                                }
+                              }}
+                              className="sr-only"
+                            />
+                          </label>
+                        )}
                       </div>
                       <div className="space-y-1 flex-1">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-mono font-semibold uppercase text-amber-700 dark:text-amber-400">
                             {room.type}
                           </span>
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingRoom(room);
-                                setRoomImageInput(room.images[0] || '');
-                                setPendingDeleteRoomId(null);
-                                setIsAddRoomOpen(true);
-                              }}
-                              className="p-1 text-stone-500 hover:text-stone-900 dark:hover:text-stone-100 cursor-pointer"
-                              title="Edit Room"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                            </button>
-                            {pendingDeleteRoomId === room.id ? (
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    deleteRoom(room.id);
-                                    setPendingDeleteRoomId(null);
-                                  }}
-                                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold cursor-pointer"
-                                >
-                                  Confirm
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setPendingDeleteRoomId(null)}
-                                  className="px-1.5 py-0.5 rounded bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-200 text-[10px] cursor-pointer"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            ) : (
+                          {hasPermission('manage_rooms') && (
+                            <div className="flex items-center gap-1">
                               <button
                                 type="button"
-                                onClick={() => setPendingDeleteRoomId(room.id)}
-                                className="p-1 text-stone-400 hover:text-rose-600 cursor-pointer"
-                                title="Delete Room"
+                                onClick={() => {
+                                  setEditingRoom(room);
+                                  setRoomImageInput(room.images[0] || '');
+                                  setPendingDeleteRoomId(null);
+                                  setIsAddRoomOpen(true);
+                                }}
+                                className="p-1 text-stone-500 hover:text-stone-900 dark:hover:text-stone-100 cursor-pointer"
+                                title="Edit Room"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Edit3 className="w-3.5 h-3.5" />
                               </button>
-                            )}
-                          </div>
+                              {pendingDeleteRoomId === room.id ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      deleteRoom(room.id);
+                                      setPendingDeleteRoomId(null);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold cursor-pointer"
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPendingDeleteRoomId(null)}
+                                    className="px-1.5 py-0.5 rounded bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-200 text-[10px] cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingDeleteRoomId(room.id)}
+                                  className="p-1 text-stone-400 hover:text-rose-600 cursor-pointer"
+                                  title="Delete Room"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
 
                         <h4 className="font-serif font-bold text-stone-900 dark:text-stone-100 text-sm">
@@ -2209,7 +2214,7 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
 
               {hasPermission('manage_staff') && (
                 <button
-                  onClick={() => setIsAddStaffOpen(true)}
+                  onClick={openAddStaffModal}
                   className={`px-4 py-2 text-xs font-semibold rounded flex items-center gap-1.5 ${themeClasses.primary}`}
                 >
                   <Plus className="w-4 h-4" />
@@ -2302,17 +2307,19 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
                           {hasPermission('manage_staff') && (
                             <button
                               type="button"
-                              onClick={() => setEditingStaffMember(member)}
+                              onClick={() => openEditStaffModal(member)}
                               className="p-1 text-stone-400 hover:text-amber-600 rounded cursor-pointer"
-                              title="Edit Staff Details & Role"
+                              title="Edit Staff Details, Role & Permissions"
                             >
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
                           )}
-                          {member.role !== 'super_admin' && hasPermission('manage_staff') && (
+                          {member.role !== 'super_admin' && member.id !== activeUser?.id && hasPermission('manage_staff') && (
                             <button
                               type="button"
-                              onClick={() => deleteStaff(member.id)}
+                              onClick={async () => {
+                                await deleteStaff(member.id);
+                              }}
                               className="p-1 text-stone-400 hover:text-rose-600 rounded cursor-pointer"
                               title="Remove Member"
                             >
@@ -2334,7 +2341,7 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
                 onClick={() => setEditingStaffMember(null)}
               >
                 <div
-                  className="bg-white dark:bg-stone-900 rounded-xl max-w-md w-full max-h-[85vh] flex flex-col overflow-hidden border border-stone-200 dark:border-stone-800 shadow-2xl"
+                  className="bg-white dark:bg-stone-900 rounded-xl max-w-2xl w-full max-h-[88vh] flex flex-col overflow-hidden border border-stone-200 dark:border-stone-800 shadow-2xl"
                   onClick={(e) => e.stopPropagation()}
                 >
                   <div className="flex justify-between items-center gap-2 px-5 py-3.5 border-b border-stone-200 dark:border-stone-800 shrink-0">
@@ -2342,45 +2349,62 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
                       <h4 className="font-serif font-bold text-base text-stone-900 dark:text-stone-50">
                         Edit Staff Member (@{editingStaffMember.username})
                       </h4>
-                      <p className="text-[11px] text-stone-500">Update identity, operational role &amp; permissions.</p>
+                      <p className="text-[11px] text-stone-500">Update identity, preset role &amp; granular RBAC permissions.</p>
                     </div>
                     <ModalDismissButton onClose={() => setEditingStaffMember(null)} ariaLabel="Close Edit Staff Modal" />
                   </div>
 
                   <form
                     key={editingStaffMember.id}
-                    onSubmit={(e) => {
+                    onSubmit={async (e) => {
                       e.preventDefault();
                       const fd = new FormData(e.currentTarget);
-                      const nextRole = fd.get('role') as StaffRole;
                       const nextName = (fd.get('name') as string).trim();
                       const nextUsername = (fd.get('username') as string).trim().toLowerCase();
                       const nextDepartment = (fd.get('department') as string).trim();
                       const nextStatus = fd.get('status') as 'active' | 'on-leave' | 'inactive';
-                      updateStaffCredentials(editingStaffMember.id, {
+                      await updateStaffCredentials(editingStaffMember.id, {
                         name: nextName,
                         username: nextUsername,
-                        role: nextRole,
+                        role: editStaffRole,
+                        permissions: editStaffPerms,
                         department: nextDepartment,
                         status: nextStatus,
                       });
-                      updateStaffRoleAndPermissions(
-                        editingStaffMember.id,
-                        nextRole,
-                        getDefaultPermissionsForRole(nextRole)
-                      );
                       setEditingStaffMember(null);
                     }}
                     className="p-5 space-y-3.5 text-xs overflow-y-auto flex-1"
                   >
-                    <div>
-                      <label className="block font-semibold mb-1">Full Name</label>
-                      <input name="name" defaultValue={editingStaffMember.name} required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block font-semibold mb-1">Full Name</label>
+                        <input name="name" defaultValue={editingStaffMember.name} required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
+                      </div>
                       <div>
                         <label className="block font-semibold mb-1">Username</label>
                         <input name="username" defaultValue={editingStaffMember.username} required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2 font-mono" />
+                      </div>
+                      <div>
+                        <label className="block font-semibold mb-1">Operational Role</label>
+                        <select
+                          name="role"
+                          value={editStaffRole}
+                          onChange={(e) => {
+                            const r = e.target.value as StaffRole;
+                            setEditStaffRole(r);
+                            setEditStaffPerms(getDefaultPermissionsForRole(r));
+                          }}
+                          className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2"
+                        >
+                          <option value="super_admin">Super Admin (Full Ownership &amp; CMS)</option>
+                          <option value="admin">Hotel Admin (Operations &amp; CMS)</option>
+                          <option value="hotel_manager">Hotel Manager (Operations &amp; Rates)</option>
+                          <option value="restaurant_owner">Restaurant Owner (F&amp;B &amp; POS)</option>
+                          <option value="receptionist">Receptionist / Front Desk Clerk</option>
+                          <option value="chef">Head Chef (Kitchen &amp; Dining)</option>
+                          <option value="waiter">Waiter / Restaurant Service Lead</option>
+                          <option value="housekeeping">Housekeeping &amp; Room Inspector</option>
+                        </select>
                       </div>
                       <div>
                         <label className="block font-semibold mb-1">Status</label>
@@ -2392,28 +2416,85 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
                       </div>
                     </div>
                     <div>
-                      <label className="block font-semibold mb-1">Operational Role</label>
-                      <select name="role" defaultValue={editingStaffMember.role} className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2">
-                        <option value="super_admin">Super Admin (Full Ownership &amp; CMS)</option>
-                        <option value="admin">Hotel Admin (Operations &amp; CMS)</option>
-                        <option value="hotel_manager">Hotel Manager (Operations &amp; Rates)</option>
-                        <option value="restaurant_owner">Restaurant Owner (F&amp;B &amp; POS)</option>
-                        <option value="receptionist">Receptionist / Front Desk Clerk</option>
-                        <option value="chef">Head Chef (Kitchen &amp; Dining)</option>
-                        <option value="waiter">Waiter / Restaurant Service Lead</option>
-                        <option value="housekeeping">Housekeeping &amp; Room Inspector</option>
-                      </select>
-                    </div>
-                    <div>
                       <label className="block font-semibold mb-1">Department</label>
                       <input name="department" defaultValue={editingStaffMember.department} required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
                     </div>
+
+                    {/* Quick Role Presets */}
+                    <div className="pt-2 border-t border-stone-200 dark:border-stone-800 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-stone-800 dark:text-stone-200">
+                          Operational Role Presets
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setEditStaffPerms(getDefaultPermissionsForRole(editStaffRole))}
+                          className="text-[11px] text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                        >
+                          Reset to role defaults ({editStaffPerms.length} selected)
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {RBAC_ROLE_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => {
+                              setEditStaffRole(preset.baseRole);
+                              setEditStaffPerms([...preset.permissions]);
+                            }}
+                            className="px-2 py-1 rounded border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 text-[11px] font-semibold hover:bg-amber-100 cursor-pointer"
+                            title={preset.description}
+                          >
+                            + {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Granular Permissions Matrix */}
+                    <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1 border border-stone-200 dark:border-stone-800 rounded-lg p-3 bg-stone-50/70 dark:bg-stone-950/40">
+                      {(['Front Office', 'Rooms & Housekeeping', 'Dining & Inventory', 'Finance & Billing', 'Admin & Governance'] as const).map((grp) => (
+                        <div key={grp} className="space-y-1">
+                          <div className="text-[10px] font-mono uppercase tracking-wider font-bold text-stone-500">
+                            {grp}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            {PERMISSION_CATALOG.filter((p) => p.group === grp).map((perm) => {
+                              const checked = editStaffPerms.includes(perm.key);
+                              return (
+                                <label
+                                  key={perm.key}
+                                  className={`flex items-start gap-2 p-1.5 rounded border text-[11px] cursor-pointer ${
+                                    checked
+                                      ? 'border-amber-400 bg-amber-50/60 dark:bg-amber-950/30 dark:border-amber-700'
+                                      : 'border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => setEditStaffPerms((prev) => toggleStaffPermissionItem(prev, perm.key))}
+                                    className="mt-0.5 accent-amber-600"
+                                  />
+                                  <span>
+                                    <span className="font-semibold block">{perm.label}</span>
+                                    <span className="text-[10px] text-stone-400 font-mono">{perm.key}</span>
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
                     <div className="flex justify-end gap-2 pt-3 border-t border-stone-200 dark:border-stone-800">
                       <button type="button" onClick={() => setEditingStaffMember(null)} className="px-3.5 py-1.5 rounded border cursor-pointer">
                         Cancel
                       </button>
                       <button type="submit" className={`px-4 py-1.5 rounded font-semibold cursor-pointer ${themeClasses.primary}`}>
-                        Save Staff Changes
+                        Save Staff &amp; Permissions
                       </button>
                     </div>
                   </form>
@@ -2498,23 +2579,26 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
                 onClick={() => setIsAddStaffOpen(false)}
               >
                 <div 
-                  className="bg-white dark:bg-stone-900 rounded-xl max-w-md w-full max-h-[85vh] flex flex-col overflow-hidden border border-stone-200 dark:border-stone-800 shadow-2xl"
+                  className="bg-white dark:bg-stone-900 rounded-xl max-w-2xl w-full max-h-[88vh] flex flex-col overflow-hidden border border-stone-200 dark:border-stone-800 shadow-2xl"
                   onClick={(e) => e.stopPropagation()}
                 >
                   <div className="flex justify-between items-center gap-2 px-5 py-3.5 border-b border-stone-200 dark:border-stone-800 shrink-0">
                     <h4 className="font-serif font-bold text-base text-stone-900 dark:text-stone-50">
-                      Add New Staff Member
+                      Add New Staff Member &amp; Custom Access
                     </h4>
                     <ModalDismissButton onClose={() => setIsAddStaffOpen(false)} ariaLabel="Close Add Staff Modal" />
                   </div>
 
                   <form onSubmit={handleSaveStaff} className="p-5 space-y-3.5 text-xs overflow-y-auto flex-1">
-                    <div>
-                      <label className="block font-semibold mb-1">Full Legal Name</label>
-                      <input name="name" placeholder="e.g. Rajesh Khadka" required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block font-semibold mb-1">Full Legal Name</label>
+                        <input name="name" placeholder="e.g. Rajesh Khadka" required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
+                      </div>
+                      <div>
+                        <label className="block font-semibold mb-1">Official Email</label>
+                        <input name="email" type="email" placeholder="e.g. rajesh@kamalhotel.np" required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
+                      </div>
                       <div>
                         <label className="block font-semibold mb-1">Login Username</label>
                         <input name="username" placeholder="e.g. rajesh" required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2 font-mono" />
@@ -2523,21 +2607,28 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
                         <label className="block font-semibold mb-1">Initial Password (min 8 chars)</label>
                         <input name="password" type="password" minLength={8} placeholder="Enter strong password" required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2 font-mono" />
                       </div>
+                      <div>
+                        <label className="block font-semibold mb-1">Phone Number</label>
+                        <input name="phone" defaultValue="+977 98" required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
+                      </div>
+                      <div>
+                        <label className="block font-semibold mb-1">Department</label>
+                        <input name="department" defaultValue="Front Office & Concierge" className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
+                      </div>
                     </div>
 
                     <div>
-                      <label className="block font-semibold mb-1">Official Email</label>
-                      <input name="email" type="email" placeholder="e.g. rajesh@kamalhotel.np" required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold mb-1">Phone Number</label>
-                      <input name="phone" defaultValue="+977 98" required className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold mb-1">Role Assignment</label>
-                      <select name="role" defaultValue="receptionist" className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2">
+                      <label className="block font-semibold mb-1">Base Role Assignment</label>
+                      <select
+                        name="role"
+                        value={addStaffRole}
+                        onChange={(e) => {
+                          const r = e.target.value as StaffRole;
+                          setAddStaffRole(r);
+                          setAddStaffPerms(getDefaultPermissionsForRole(r));
+                        }}
+                        className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2"
+                      >
                         <option value="admin">Hotel Admin (Operations &amp; CMS)</option>
                         <option value="hotel_manager">Hotel Manager (Operations &amp; Rates)</option>
                         <option value="restaurant_owner">Restaurant Owner (F&amp;B &amp; POS)</option>
@@ -2549,9 +2640,64 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
                       </select>
                     </div>
 
-                    <div>
-                      <label className="block font-semibold mb-1">Department</label>
-                      <input name="department" defaultValue="Front Office & Concierge" className="w-full bg-stone-50 dark:bg-stone-800 border rounded p-2" />
+                    <div className="pt-2 border-t border-stone-200 dark:border-stone-800 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-stone-800 dark:text-stone-200">
+                          Quick Operational Role Presets ({addStaffPerms.length} perms)
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {RBAC_ROLE_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => {
+                              setAddStaffRole(preset.baseRole);
+                              setAddStaffPerms([...preset.permissions]);
+                            }}
+                            className="px-2 py-1 rounded border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 text-[11px] font-semibold hover:bg-amber-100 cursor-pointer"
+                            title={preset.description}
+                          >
+                            + {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5 max-h-48 overflow-y-auto pr-1 border border-stone-200 dark:border-stone-800 rounded-lg p-3 bg-stone-50/70 dark:bg-stone-950/40">
+                      {(['Front Office', 'Rooms & Housekeeping', 'Dining & Inventory', 'Finance & Billing', 'Admin & Governance'] as const).map((grp) => (
+                        <div key={grp} className="space-y-1">
+                          <div className="text-[10px] font-mono uppercase tracking-wider font-bold text-stone-500">
+                            {grp}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            {PERMISSION_CATALOG.filter((p) => p.group === grp).map((perm) => {
+                              const checked = addStaffPerms.includes(perm.key);
+                              return (
+                                <label
+                                  key={perm.key}
+                                  className={`flex items-start gap-2 p-1.5 rounded border text-[11px] cursor-pointer ${
+                                    checked
+                                      ? 'border-amber-400 bg-amber-50/60 dark:bg-amber-950/30 dark:border-amber-700'
+                                      : 'border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => setAddStaffPerms((prev) => toggleStaffPermissionItem(prev, perm.key))}
+                                    className="mt-0.5 accent-amber-600"
+                                  />
+                                  <span>
+                                    <span className="font-semibold block">{perm.label}</span>
+                                    <span className="text-[10px] text-stone-400 font-mono">{perm.key}</span>
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
                     </div>
 
                     <div className="flex justify-end gap-2.5 pt-3 border-t border-stone-200 dark:border-stone-800">
@@ -2576,10 +2722,7 @@ export const StaffDashboard: React.FC<StaffDashboardProps> = ({ onPreviewGuestSi
         {/* TAB 7: NOTIFICATIONS */}
         {activeTab === 'notifications' && (
           <div className="space-y-6">
-            {(activeRole === 'super_admin' ||
-              activeRole === 'admin' ||
-              activeRole === 'hotel_manager' ||
-              activeRole === 'receptionist') && <WakeUpCallFrontDeskPanel />}
+            {hasAnyPermission(['process_checkin', 'manage_bookings']) && <WakeUpCallFrontDeskPanel />}
 
             <div className="bg-white dark:bg-stone-900 rounded-xl border border-stone-200 dark:border-stone-800 p-6 shadow-sm space-y-6">
               <div>

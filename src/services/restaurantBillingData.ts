@@ -269,7 +269,120 @@ export const INITIAL_BILL_SETTINGS: BillSettings = {
   currencyFormat: 'auto',
   watermarkText: 'KAMAL HOTEL OFFICIAL FOLIO',
   accentColor: '#991b1b',
+  headerConfig: {
+    showLogo: true,
+    showAddress: true,
+    showPanVat: true,
+    showContactPhone: true,
+    showContactEmail: true,
+    showWatermarkBanner: true,
+    customBannerNote: '',
+    headerAlignment: 'left',
+  },
+  metadataConfig: {
+    showInvoiceNumber: true,
+    showIssuedAt: true,
+    showBookingCode: true,
+    showRoomNumber: true,
+    showStayDates: true,
+    showGuestContact: true,
+    showOperatorActor: true,
+    showPaymentStatusBadge: true,
+  },
+  lineItemsConfig: {
+    showCodeColumn: true,
+    showCategoryColumn: true,
+    showDateSubtext: true,
+    showQuantityColumn: true,
+    showRateColumn: true,
+    showLineDiscountColumn: false,
+    showLineTaxColumn: false,
+    rowDensity: 'comfortable',
+  },
+  summaryConfig: {
+    showSubtotal: true,
+    showDiscount: true,
+    showServiceCharge: true,
+    showTaxBreakdown: true,
+    showRoundingAdjustment: false,
+    showGrandTotal: true,
+    showAmountInWords: true,
+  },
+  paymentConfig: {
+    showPaymentMethod: true,
+    showAmountPaid: true,
+    showBalanceDue: true,
+    showChangeReturned: true,
+    showReferenceId: true,
+  },
+  footerConfig: {
+    showQrCode: true,
+    showBarcode: true,
+    showTermsAndConditions: true,
+    showRemarksNote: true,
+    showSignatoryStamp: true,
+    showCopyLabel: true,
+    defaultCopyLabel: 'ORIGINAL',
+  },
+  typographyConfig: {
+    fontScale: 'standard',
+    borderStyle: 'classic',
+    sectionSpacing: 'normal',
+  },
+  printerDefaults: {
+    defaultPrinter: 'a4',
+    customWidthMm: 210,
+    customHeightMm: 297,
+    marginMm: 10,
+    scalePercent: 100,
+    templatePrinterMap: {
+      'heritage-gold': 'a4',
+      'executive-modern': 'a4',
+      'minimalist-clean': 'a5',
+      'regal-himalayan': 'a4',
+      'compact-pos-thermal': 'thermal_80mm',
+    },
+  },
 };
+
+export function mergeBillSettings(
+  base: BillSettings = INITIAL_BILL_SETTINGS,
+  incoming?: Partial<BillSettings> | null
+): BillSettings {
+  const src = incoming || {};
+  const init = INITIAL_BILL_SETTINGS;
+  const mergedShowQr =
+    src.footerConfig?.showQrCode ?? src.showQrCodeForPayment ?? base.showQrCodeForPayment ?? true;
+
+  return {
+    ...init,
+    ...base,
+    ...src,
+    showQrCodeForPayment: mergedShowQr,
+    headerConfig: { ...init.headerConfig!, ...(base.headerConfig || {}), ...(src.headerConfig || {}) },
+    metadataConfig: { ...init.metadataConfig!, ...(base.metadataConfig || {}), ...(src.metadataConfig || {}) },
+    lineItemsConfig: { ...init.lineItemsConfig!, ...(base.lineItemsConfig || {}), ...(src.lineItemsConfig || {}) },
+    summaryConfig: { ...init.summaryConfig!, ...(base.summaryConfig || {}), ...(src.summaryConfig || {}) },
+    paymentConfig: { ...init.paymentConfig!, ...(base.paymentConfig || {}), ...(src.paymentConfig || {}) },
+    footerConfig: {
+      ...init.footerConfig!,
+      ...(base.footerConfig || {}),
+      ...(src.footerConfig || {}),
+      showQrCode: mergedShowQr,
+    },
+    typographyConfig: { ...init.typographyConfig!, ...(base.typographyConfig || {}), ...(src.typographyConfig || {}) },
+    printerDefaults: {
+      ...init.printerDefaults!,
+      ...(base.printerDefaults || {}),
+      ...(src.printerDefaults || {}),
+      templatePrinterMap: {
+        ...(init.printerDefaults?.templatePrinterMap || {}),
+        ...(base.printerDefaults?.templatePrinterMap || {}),
+        ...(src.printerDefaults?.templatePrinterMap || {}),
+      },
+    },
+  };
+}
 
 export const INITIAL_INVOICES: MasterInvoice[] = [
   {

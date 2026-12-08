@@ -7,6 +7,7 @@ import { RoomCatalog } from './RoomCatalog';
 import { AmenitiesSection } from './AmenitiesSection';
 import { KathmanduWeatherWidget } from './Weather/KathmanduWeatherWidget';
 import { NeighborhoodGuide } from './NeighborhoodGuide';
+import { BookingPartnersStrip } from './Common/BookingPartnersStrip';
 import { 
   Star, 
   MapPin, 
@@ -803,6 +804,14 @@ export const GuestLanding: React.FC<GuestLandingProps> = ({ onOpenDashboard, onO
             </div>
 
           </div>
+
+          {themeConfig.showOtaFooterBar !== false && (
+            <BookingPartnersStrip
+              headline={themeConfig.otaFooterHeadline}
+              subtext={themeConfig.otaFooterSubtext}
+              partners={themeConfig.otaPartners}
+            />
+          )}
 
           <div className="pt-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#8E8477]">
             <div>

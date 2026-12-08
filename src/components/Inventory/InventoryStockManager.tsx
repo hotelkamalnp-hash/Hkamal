@@ -533,7 +533,7 @@ export const InventoryStockManager: React.FC = () => {
               <div className="flex justify-end gap-2 pt-3 border-t">
                 <button
                   type="button"
-                  onClick={() => setIsAddStockOpen(false)}
+                  onClick={() => { setIsAddStockOpen(false); setEditingStock(null); }}
                   className="px-3.5 py-1.5 rounded border"
                 >
                   Cancel
